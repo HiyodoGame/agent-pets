@@ -349,7 +349,8 @@ export function SettingsPage() {
     draft.decisionTimeoutMinutes !== settings.decisionTimeoutMinutes ||
     draft.decisionSound !== settings.decisionSound ||
     JSON.stringify(draft.agentLimits ?? {}) !== JSON.stringify(settings.agentLimits ?? {}) ||
-    JSON.stringify(draft.agentModels ?? {}) !== JSON.stringify(settings.agentModels ?? {})
+    JSON.stringify(draft.agentModels ?? {}) !== JSON.stringify(settings.agentModels ?? {}) ||
+    JSON.stringify(draft.remoteHosts ?? []) !== JSON.stringify(settings.remoteHosts ?? [])
   ))
 
   function patchAgentLimit(agentId: string, value: string) {
@@ -366,6 +367,11 @@ export function SettingsPage() {
     if (value.trim() === '') delete models[agentId]
     else models[agentId] = value
     setDraft({ ...draft, agentModels: models })
+  }
+
+  function patchRemoteHosts(value: string) {
+    if (!draft) return
+    setDraft({ ...draft, remoteHosts: value.split(/[,\n]/).map((host) => host.trim()).filter(Boolean) })
   }
 
   return (
@@ -456,6 +462,16 @@ export function SettingsPage() {
                   ))}
                 </div>
               ) : null}
+              <label className="field">
+                <span>{t('console.settings.remoteHosts')}</span>
+                <input
+                  value={(draft.remoteHosts ?? []).join(', ')}
+                  spellCheck={false}
+                  placeholder={t('console.settings.remoteHostsPlaceholder')}
+                  onChange={(event) => patchRemoteHosts(event.target.value)}
+                />
+                <span className="field-hint">{t('console.settings.remoteHostsHint')}</span>
+              </label>
               <div className="settings-actions">
                 <button type="button" className="button primary" disabled={!dirty || busy} onClick={() => void save()}>
                   {busy ? <Loader2 className="spin" aria-hidden="true" /> : null}

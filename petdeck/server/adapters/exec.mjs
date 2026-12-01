@@ -154,7 +154,7 @@ export function quoteForCmd(value) {
  * @returns {Promise<{status:number, stdout:string, stderr:string, error:boolean, summary:string}>}
  */
 export function runCli(cmd, args = [], opts = {}) {
-  const { input, timeout = 60000, spawnImpl = spawn, resolve = true, env = process.env, signal = null } = opts;
+  const { input, timeout = 60000, spawnImpl = spawn, resolve = true, env = process.env, signal = null, cwd = undefined } = opts;
   const target = resolve ? resolveExecutable(cmd, { platform: opts.platform, env, isFileImpl: opts.isFile }) : { file: cmd, viaCmd: false };
   // preface is the shim's own argument (a node-script entry), never user text.
   const preface = target.preface ?? [];
@@ -181,7 +181,7 @@ export function runCli(cmd, args = [], opts = {}) {
     };
     const spawnSummary = (e) => (e && typeof e.code === 'string' && /^[A-Z0-9_]+$/.test(e.code) ? 'spawn-error:' + e.code : 'spawn-error');
     try {
-      child = spawnImpl(spawnCmd, spawnArgs, { shell: false, stdio: ['pipe', 'pipe', 'pipe'] });
+      child = spawnImpl(spawnCmd, spawnArgs, { shell: false, stdio: ['pipe', 'pipe', 'pipe'], cwd });
     } catch (e) {
       return finish({ status: -1, stdout: '', stderr: String(e?.message ?? e), error: true, summary: spawnSummary(e) });
     }

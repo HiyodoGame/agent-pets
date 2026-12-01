@@ -7,7 +7,7 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 
-export const SCHEMA_VERSION = 7;
+export const SCHEMA_VERSION = 8;
 
 export function resolveDataDir(env = process.env) {
   if (env.PETDECK_DATA_DIR) return path.resolve(env.PETDECK_DATA_DIR);
@@ -29,7 +29,7 @@ const TASK_FIELDS = new Set([
   'title', 'prompt', 'acceptance', 'agent', 'status', 'worktree_path', 'branch', 'session_id', 'permission_mode',
   'allow_unisolated', 'depends_on', 'priority', 'queued_prompt', 'queued_resume',
   'summary', 'last_feedback', 'reviewed_at', 'merged_at', 'merge_token', 'merge_token_expires',
-  'reject_count', 'updated_at',
+  'reject_count', 'pr_url', 'pr_number', 'pr_state', 'updated_at',
 ]);
 const RUN_FIELDS = new Set(['session_id', 'pid', 'status', 'ended_at', 'exit_code', 'error', 'cost_usd', 'tokens_in', 'tokens_out', 'tokens_cache']);
 const DECISION_FIELDS = new Set(['status', 'answer', 'answered_at', 'expires_at']);
@@ -140,6 +140,9 @@ function migrate(db) {
       merged_at INTEGER,
       merge_token TEXT,
       merge_token_expires INTEGER,
+      pr_url TEXT,
+      pr_number INTEGER,
+      pr_state TEXT,
       reject_count INTEGER NOT NULL DEFAULT 0,
       created_at INTEGER NOT NULL,
       updated_at INTEGER NOT NULL
@@ -269,6 +272,10 @@ function migrate(db) {
   if (!runColumns.has('tokens_in')) db.exec('ALTER TABLE runs ADD COLUMN tokens_in INTEGER');
   if (!runColumns.has('tokens_out')) db.exec('ALTER TABLE runs ADD COLUMN tokens_out INTEGER');
   if (!runColumns.has('tokens_cache')) db.exec('ALTER TABLE runs ADD COLUMN tokens_cache INTEGER');
+  // v7 -> v8: task-bound GitHub pull requests and their last known state.
+  if (!taskColumns.has('pr_url')) db.exec('ALTER TABLE tasks ADD COLUMN pr_url TEXT');
+  if (!taskColumns.has('pr_number')) db.exec('ALTER TABLE tasks ADD COLUMN pr_number INTEGER');
+  if (!taskColumns.has('pr_state')) db.exec('ALTER TABLE tasks ADD COLUMN pr_state TEXT');
 }
 
 function createStore(db) {

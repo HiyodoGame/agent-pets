@@ -13,10 +13,11 @@ import { createSecretBox, isDpapiValue } from './secrets.mjs';
 import { createRuntimeEventBus } from './event-bus.mjs';
 import { createSupervisor } from './supervisor.mjs';
 import {
-  createWorktree, currentBranch, statusPorcelain, statusPorcelainSync, commitAllSync, mergeTreeCheck,
+  createWorktree, currentBranch, git, statusPorcelain, statusPorcelainSync, commitAllSync, mergeTreeCheck,
   mergePreview as buildMergePreview, mergeBranch, deleteBranch, branchMergeStatus,
   disposeWorktree, isWorktreeRegistered,
 } from './worktree.mjs';
+import { runCli } from '../adapters/exec.mjs';
 import { detectDecision } from './decision-detector.mjs';
 import {
   MANAGER_DEFAULTS, ManagerClientError, PROPOSE_TASKS_TOOL, buildLocalReport,
@@ -43,6 +44,7 @@ const DEFAULT_SETTINGS = {
   decisionSound: true,
   agentLimits: {},
   agentModels: {},
+  remoteHosts: [],
 };
 
 export class RuntimeError extends Error {
@@ -107,6 +109,7 @@ export function createRuntimeService({
   logger = console,
   managerClient: injectedManagerClient = null,
   secretBox: injectedSecretBox = null,
+  commandRunner = runCli,
 } = {}) {
   const dir = dataDir ?? resolveDataDir(env);
   const log = typeof logger?.child === 'function' ? logger.child('runtime') : logger;
@@ -326,6 +329,12 @@ export function createRuntimeService({
       }
     }
     next.agentModels = models;
+    const hostRe = /^[A-Za-z0-9_.-]+(@[A-Za-z0-9_.-]+)?$/;
+    const hosts = Array.isArray(next.remoteHosts) ? next.remoteHosts : [];
+    next.remoteHosts = [...new Set(hosts
+      .filter((host) => typeof host === 'string' && hostRe.test(host.trim()) && !host.trim().startsWith('-'))
+      .map((host) => host.trim())
+      .slice(0, 20))];
     return next;
   }
 
@@ -370,6 +379,18 @@ export function createRuntimeService({
         models[agentId] = model;
       }
       db.setSetting('agentModels', models);
+    }
+    if (patch.remoteHosts != null) {
+      if (!Array.isArray(patch.remoteHosts)) throw new RuntimeError('INVALID_INPUT', 'remoteHosts must be an array');
+      const hostRe = /^[A-Za-z0-9_.-]+(@[A-Za-z0-9_.-]+)?$/;
+      const hosts = [];
+      for (const raw of patch.remoteHosts) {
+        const host = typeof raw === 'string' ? raw.trim() : '';
+        if (!host) continue;
+        if (!hostRe.test(host)) throw new RuntimeError('INVALID_INPUT', 'invalid remote host: ' + host.slice(0, 80));
+        hosts.push(host);
+      }
+      db.setSetting('remoteHosts', [...new Set(hosts)].slice(0, 20));
     }
     scheduleDrain();
     return getSettings();
@@ -1767,6 +1788,9 @@ export function createRuntimeService({
     if (!['review', 'pending_merge'].includes(task.status)) {
       throw new RuntimeError('TASK_NOT_IN_REVIEW', 'task is not waiting for acceptance', 409);
     }
+    if (task.pr_number && task.pr_state === 'OPEN') {
+      throw new RuntimeError('PR_OPEN', 'close the pull request before rejecting the task', 409);
+    }
     const text = requireText(feedback, 'feedback', 4000);
     const nextAgent = agent ? requireAgent(agent).id : task.agent;
     const sameAgent = nextAgent === task.agent;
@@ -1847,6 +1871,9 @@ export function createRuntimeService({
     if (task.status !== 'pending_merge') {
       throw new RuntimeError('TASK_NOT_PENDING_MERGE', 'task is not waiting for merge', 409);
     }
+    if (task.pr_number) {
+      throw new RuntimeError('PR_EXISTS', 'task is tracked by a pull request; sync the PR instead of merging locally', 409);
+    }
     if (!task.merge_token || !tokenMatches(task.merge_token, token)) {
       throw new RuntimeError('MERGE_TOKEN_INVALID', 'merge authorization is missing or invalid', 409);
     }
@@ -1913,6 +1940,9 @@ export function createRuntimeService({
     const task = requireTask(taskId);
     assertNotActive(taskId);
     if (task.status !== 'pending_merge') throw new RuntimeError('TASK_NOT_PENDING_MERGE', 'task is not waiting for merge', 409);
+    if (task.pr_number && task.pr_state === 'OPEN') {
+      throw new RuntimeError('PR_OPEN', 'close the pull request before abandoning the merge', 409);
+    }
     db.updateTask(taskId, {
       status: 'completed',
       merged_at: null,
@@ -1924,8 +1954,148 @@ export function createRuntimeService({
     return getTaskDetail(taskId);
   }
 
-  async function cleanupTask(taskId, { discard = false } = {}) {
+  function prNumberFromUrl(url) {
+    const match = /\/pull\/(\d+)/.exec(String(url ?? ''));
+    return match ? Number(match[1]) : null;
+  }
+
+  async function githubRemote(project) {
+    let url;
+    try { url = await git(['remote', 'get-url', 'origin'], { cwd: project.path }); }
+    catch { throw new RuntimeError('PR_REMOTE_MISSING', 'project has no origin remote', 409); }
+    if (!/github\.com[:/]/i.test(url) && !/\.ghe\.com[:/]/i.test(url)) {
+      throw new RuntimeError('PR_REMOTE_UNSUPPORTED', 'pull requests currently require a GitHub origin remote', 409);
+    }
+    return url;
+  }
+
+  async function runGh(args, { cwd, input = null } = {}) {
+    const result = await commandRunner('gh', args, { cwd, input, timeout: 60_000 });
+    if (result.error || result.status !== 0) {
+      const code = result.summary === 'spawn-error:ENOENT' ? 'PR_GH_UNAVAILABLE' : 'PR_COMMAND_FAILED';
+      throw new RuntimeError(code, 'gh command failed (' + (result.summary || 'unknown') + ')', 409);
+    }
+    return String(result.stdout ?? '').trim();
+  }
+
+  function normalizeChecks(raw) {
+    const checks = (Array.isArray(raw) ? raw : []).map((check) => ({
+      name: String(check?.name ?? check?.context ?? check?.workflowName ?? 'check').slice(0, 120),
+      status: String(check?.status ?? '').slice(0, 40),
+      conclusion: String(check?.conclusion ?? '').slice(0, 40),
+      url: typeof check?.detailsUrl === 'string' ? check.detailsUrl : (typeof check?.targetUrl === 'string' ? check.targetUrl : null),
+    }));
+    const failed = checks.filter((check) => ['FAILURE', 'TIMED_OUT', 'CANCELLED', 'ACTION_REQUIRED'].includes(check.conclusion)).length;
+    const pending = checks.filter((check) => check.status && check.status !== 'COMPLETED').length;
+    const success = checks.filter((check) => check.conclusion === 'SUCCESS').length;
+    return { checks, summary: { total: checks.length, success, failure: failed, pending } };
+  }
+
+  async function pullRequestView(task, project, { sync = false } = {}) {
+    if (!task.pr_number) throw new RuntimeError('PR_NOT_FOUND', 'task has no pull request', 404);
+    await githubRemote(project);
+    const raw = await runGh([
+      'pr', 'view', String(task.pr_number),
+      '--json', 'url,number,state,mergeable,title,statusCheckRollup',
+    ], { cwd: project.path });
+    let view;
+    try { view = JSON.parse(raw); } catch { throw new RuntimeError('PR_BAD_RESPONSE', 'gh returned an unreadable pull request', 502); }
+    const state = String(view.state ?? '').toUpperCase();
+    const normalized = normalizeChecks(view.statusCheckRollup);
+    const pr = {
+      url: typeof view.url === 'string' ? view.url : task.pr_url,
+      number: Number(view.number ?? task.pr_number),
+      state,
+      mergeable: String(view.mergeable ?? '').toUpperCase(),
+      title: typeof view.title === 'string' ? view.title : task.title,
+      ...normalized,
+    };
+    if (sync) {
+      db.updateTask(task.id, { pr_state: state || null });
+      if (state === 'MERGED' && task.status === 'pending_merge') {
+        db.updateTask(task.id, { status: 'merged', merged_at: Date.now(), pr_state: 'MERGED' });
+        recordEvent('task.pr_merged', { pr: pr.number, url: pr.url }, { taskId: task.id, runId: null });
+        lifecycle('info', 'task.pr_merged', { taskId: task.id, pr: pr.number });
+        scheduleDrain();
+      } else if (state === 'CLOSED') {
+        recordEvent('task.pr_closed', { pr: pr.number, url: pr.url }, { taskId: task.id, runId: null });
+      }
+    }
+    return { task: getTaskView(task.id), pr };
+  }
+
+  async function createPullRequest(taskId, { title = null, body = '', draft = false } = {}) {
+    assertTaskOperationFree(taskId);
     const task = requireTask(taskId);
+    releaseFinishedActive(taskId);
+    assertNotActive(taskId);
+    if (task.status !== 'pending_merge') {
+      throw new RuntimeError('TASK_NOT_PENDING_MERGE', 'accept the task before creating a pull request', 409);
+    }
+    if (task.pr_number) throw new RuntimeError('PR_EXISTS', 'task already has a pull request', 409);
+    const project = requireProject(task.project_id);
+    if (project.kind !== 'git') throw new RuntimeError('NOT_GIT_PROJECT', 'this project is not a git repository', 409);
+    if (!task.branch) throw new RuntimeError('NO_BRANCH', 'task has no branch to publish', 409);
+    await assertWorktreeClean(task);
+    await githubRemote(project);
+    const base = mergeBase(project) || await currentBranch(project.path);
+    if (!base) throw new RuntimeError('NO_BASE_BRANCH', 'project base branch is not recorded', 409);
+    const prTitle = requireText(title || task.title, 'title', 200);
+    const prBody = typeof body === 'string' ? body.slice(0, 60_000) : '';
+    taskOperations.add(taskId);
+    try {
+      const push = await commandRunner('git', ['-C', project.path, 'push', '-u', 'origin', task.branch], { timeout: 120_000 });
+      if (push.error || push.status !== 0) {
+        throw new RuntimeError('PR_PUSH_FAILED', 'git push failed (' + (push.summary || 'unknown') + ')', 409);
+      }
+      let url;
+      try {
+        url = await runGh([
+          'pr', 'create',
+          '--head=' + task.branch,
+          '--base=' + base,
+          '--title=' + prTitle,
+          '--body-file', '-',
+          ...(draft ? ['--draft'] : []),
+        ], { cwd: project.path, input: prBody });
+      } catch (error) {
+        // A PR may already exist for this branch (e.g. after a retry). Adopt it.
+        try {
+          const existing = JSON.parse(await runGh(['pr', 'view', task.branch, '--json', 'url,number,state'], { cwd: project.path }));
+          url = typeof existing.url === 'string' ? existing.url : '';
+        } catch { throw error; }
+      }
+      const number = prNumberFromUrl(url);
+      if (!number) throw new RuntimeError('PR_BAD_RESPONSE', 'gh did not return a pull request url', 502);
+      db.updateTask(taskId, { pr_url: url, pr_number: number, pr_state: 'OPEN' });
+      recordEvent('task.pr_created', { pr: number, url, draft: Boolean(draft) }, { taskId, runId: null });
+      lifecycle('info', 'task.pr_created', { taskId, pr: number, draft: Boolean(draft) });
+      const refreshed = requireTask(taskId);
+      try { return await pullRequestView(refreshed, project, { sync: false }); }
+      catch {
+        return {
+          task: getTaskView(taskId),
+          pr: { url, number, state: 'OPEN', mergeable: '', title: prTitle, checks: [], summary: { total: 0, success: 0, failure: 0, pending: 0 } },
+        };
+      }
+    } finally {
+      taskOperations.delete(taskId);
+    }
+  }
+
+  async function syncPullRequest(taskId) {
+    const task = requireTask(taskId);
+    const project = requireProject(task.project_id);
+    return pullRequestView(task, project, { sync: true });
+  }
+
+  async function getPullRequest(taskId) {
+    const task = requireTask(taskId);
+    const project = requireProject(task.project_id);
+    return pullRequestView(task, project, { sync: false });
+  }
+
+  async function cleanupTask(taskId, { discard = false } = {}) {    const task = requireTask(taskId);
     assertNotActive(taskId);
     if (!['merged', 'completed', 'stopped', 'failed'].includes(task.status)) {
       throw new RuntimeError('TASK_NOT_CLEANABLE', 'task must be merged, completed, stopped or failed before cleanup', 409);
@@ -2126,6 +2296,9 @@ export function createRuntimeService({
     authorizeMerge,
     mergeTask,
     abandonMerge,
+    createPullRequest,
+    syncPullRequest,
+    getPullRequest,
     cleanupTask,
     deleteTask,
     createBackup,

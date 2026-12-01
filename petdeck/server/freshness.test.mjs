@@ -8,6 +8,16 @@ const ok = (id, rows) => ({ id, observe: () => rows });
 const down = (id) => ({ id, observe: () => { throw new Error('source down'); } });
 const row = (agent, session, status = 'running') => ({ agent, source: 'test', session, status, lastMessage: 'm' });
 
+test('pollOnce: remote adapter receives the configured hosts', async () => {
+  const seen = [];
+  const adapter = {
+    id: 'remote',
+    observe: async (options) => { seen.push(options); return []; },
+  };
+  await pollOnce([adapter], new Map(), 1000, { remoteHosts: ['me@build-box', 'dev2'] });
+  assert.deepEqual(seen[0], { hosts: ['me@build-box', 'dev2'] });
+});
+
 test('pollOnce: success marks rows fresh and records lastGood', async () => {
   const r = await pollOnce([ok('codex', [row('codex', 's1')])], new Map(), 1000);
   assert.equal(r.sessions.length, 1);

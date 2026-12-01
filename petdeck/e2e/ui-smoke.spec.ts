@@ -35,12 +35,22 @@ test('demo console: today, project detail, task review, settings and reports ren
 
   await page.goto('/settings')
   await expect(page.getByText('每 Agent 并发与模型', { exact: true })).toBeVisible()
+  await expect(page.getByText('远程 SSH 主机', { exact: true })).toBeVisible()
 
   await page.goto('/reports')
   await expect(page.getByText('用量与成本', { exact: true })).toBeVisible()
   await expect(page.getByText('claude-code', { exact: true }).first()).toBeVisible()
 
   expect(errors, 'console errors on demo pages').toEqual([])
+})
+
+test('pull request panel: create and sync a demo PR', async ({ page }) => {
+  await openDemo(page, '/tasks/demo-t3')
+  await page.getByRole('button', { name: '创建 Pull Request' }).click()
+  await page.getByRole('button', { name: '推送并创建 PR' }).click()
+  await expect(page.getByText('PR #42', { exact: true })).toBeVisible()
+  await expect(page.getByRole('button', { name: '同步 PR 状态' })).toBeVisible()
+  await expect(page.getByText('build', { exact: true })).toBeVisible()
 })
 
 test('new task dialog: an unisolated auto-writing agent requires explicit consent', async ({ page }) => {

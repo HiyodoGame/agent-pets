@@ -26,6 +26,13 @@ const CODE_KEYS: Record<string, MessageKey> = {
   PROJECT_HAS_TASKS: 'console.error.projectHasTasks',
   TASK_DELETE_BLOCKED: 'console.error.taskDeleteBlocked',
   TASK_DELETE_REQUIRES_CLEANUP: 'console.error.taskDeleteCleanup',
+  PR_REMOTE_MISSING: 'console.error.prRemoteMissing',
+  PR_REMOTE_UNSUPPORTED: 'console.error.prRemoteUnsupported',
+  PR_GH_UNAVAILABLE: 'console.error.prGhUnavailable',
+  PR_COMMAND_FAILED: 'console.error.prCommandFailed',
+  PR_PUSH_FAILED: 'console.error.prPushFailed',
+  PR_EXISTS: 'console.error.prExists',
+  PR_OPEN: 'console.error.prOpen',
 }
 
 export interface RuntimeErrorInfo {

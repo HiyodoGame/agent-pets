@@ -38,6 +38,26 @@ export const LEVELS: { minXp: number; titleKey: MessageKey }[] = [
   { minXp: 2000, titleKey: 'growth.title.7' },
 ]
 
+export interface Achievement {
+  id: string
+  titleKey: MessageKey
+  hintKey: MessageKey
+  unlocked: (state: GrowthState) => boolean
+}
+
+export const ACHIEVEMENTS: Achievement[] = [
+  { id: 'first-task', titleKey: 'growth.achievement.firstTask', hintKey: 'growth.achievement.firstTaskHint', unlocked: (s) => s.tasks >= 1 },
+  { id: 'ten-tasks', titleKey: 'growth.achievement.tenTasks', hintKey: 'growth.achievement.tenTasksHint', unlocked: (s) => s.tasks >= 10 },
+  { id: 'fifty-tasks', titleKey: 'growth.achievement.fiftyTasks', hintKey: 'growth.achievement.fiftyTasksHint', unlocked: (s) => s.tasks >= 50 },
+  { id: 'week-streak', titleKey: 'growth.achievement.weekStreak', hintKey: 'growth.achievement.weekStreakHint', unlocked: (s) => s.streakDays >= 7 },
+  { id: 'ten-pets', titleKey: 'growth.achievement.tenPets', hintKey: 'growth.achievement.tenPetsHint', unlocked: (s) => s.pets >= 10 },
+  { id: 'level-five', titleKey: 'growth.achievement.levelFive', hintKey: 'growth.achievement.levelFiveHint', unlocked: (s) => s.xp >= 480 },
+]
+
+export function unlockedAchievements(state: GrowthState): Achievement[] {
+  return ACHIEVEMENTS.filter((achievement) => achievement.unlocked(state))
+}
+
 export interface GrowthProgress {
   level: number
   titleKey: MessageKey

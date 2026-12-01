@@ -177,7 +177,7 @@ const agents: AgentInfo[] = [
   { id: 'opencode', name: 'opencode', form: 'cli', command: 'opencode', capabilities: { host: true, stream: true, resume: true, suspend: true, decisions: true, permissionModes: ['default'], permissionModeSemantics: { default: 'autoAll' } } },
 ]
 
-const settings: RuntimeSettings = { maxConcurrent: 2, decisionTimeoutMinutes: 10, decisionSound: true, agentLimits: { 'claude-code': 1 }, agentModels: { 'claude-code': 'sonnet-4' } }
+const settings: RuntimeSettings = { maxConcurrent: 2, decisionTimeoutMinutes: 10, decisionSound: true, agentLimits: { 'claude-code': 1 }, agentModels: { 'claude-code': 'sonnet-4' }, remoteHosts: ['demo@build-box'] }
 
 const managerSettings: ManagerSettings = {
   provider: 'openai', baseUrl: 'https://api.openai.com/v1', model: 'demo-model', temperature: 0.3, timeoutMs: 60_000,
@@ -296,6 +296,25 @@ export function demoRequest<T>(path: string, init: RequestInit = {}): T {
     if (action === 'events') return { ok: true, events: events[taskId] ?? [] } as T
     if (action === 'artifacts') return { ok: true, artifacts: artifacts[taskId] ?? [] } as T
     if (action === 'merge-preview') return { ok: true, preview: mergePreview(taskId) } as T
+    if (action === 'pull-request') {
+      const task = tasks.find((item) => item.id === taskId)
+      if (method === 'POST') {
+        if (task) { task.pr_url = 'https://github.com/demo/aurora-site/pull/42'; task.pr_number = 42; task.pr_state = 'OPEN' }
+      }
+      const pr = {
+        url: task?.pr_url ?? 'https://github.com/demo/aurora-site/pull/42',
+        number: task?.pr_number ?? 42,
+        state: task?.pr_state ?? 'OPEN',
+        mergeable: 'MERGEABLE',
+        title: task?.title ?? 'Demo PR',
+        checks: [
+          { name: 'build', status: 'COMPLETED', conclusion: 'SUCCESS', url: null },
+          { name: 'e2e', status: 'IN_PROGRESS', conclusion: '', url: null },
+        ],
+        summary: { total: 2, success: 1, failure: 0, pending: 1 },
+      }
+      return { ok: true, task: taskDetail(taskId).task, pr } as T
+    }
     if (!action && method === 'GET') return { ok: true, ...taskDetail(taskId) } as T
     if (action === 'start') { setTaskStatus(taskId, 'running'); return { ok: true, run: { taskId, runId: id('demo-run'), status: 'running' } } as T }
     if (action === 'resume') { setTaskStatus(taskId, 'running'); return { ok: true, run: { taskId, runId: id('demo-run'), status: 'running' } } as T }

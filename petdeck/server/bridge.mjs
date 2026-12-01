@@ -157,7 +157,12 @@ export function createApp({
     if (pollInFlight) return;
     pollInFlight = true;
     try {
-      const res = await pollOnce(adapters, lastGood, Date.now());
+      const res = await pollOnce(adapters, lastGood, Date.now(), {
+        remoteHosts: (() => {
+          const hosts = typeof runtime?.getSettings === 'function' ? runtime.getSettings().remoteHosts : [];
+          return Array.isArray(hosts) && hosts.length > 0 ? hosts : undefined;
+        })(),
+      });
       lastGood = res.lastGood;
       sources = res.sources;
       // Group by repository root and flush relay scratch dirs before anything is
@@ -762,6 +767,28 @@ export function createApp({
         try { artifactId = decodeURIComponent(artifactRoute[1]); } catch { return json(res, req, 400, { ok: false, error: 'invalid artifact id' }); }
         try { return json(res, req, 200, { ok: true, ...runtime.removeArtifact(payload.taskId, artifactId) }); }
         catch (e) { return runtimeFailure(res, req, e, logger); }
+      }
+      return json(res, req, 405, { ok: false, error: 'method not allowed' });
+    }
+
+    const pullRequestRoute = url.pathname.match(/^\/api\/runtime\/tasks\/([^/]+)\/pull-request(?:\/(sync))?$/);
+    if (pullRequestRoute) {
+      if (!runtime) return runtimeUnavailable(res, req);
+      let taskId;
+      try { taskId = decodeURIComponent(pullRequestRoute[1]); } catch { return json(res, req, 400, { ok: false, error: 'invalid task id' }); }
+      const sync = Boolean(pullRequestRoute[2]);
+      if (req.method === 'GET' && !sync) {
+        if (readGuard()) return;
+        try { return json(res, req, 200, { ok: true, ...(await runtime.getPullRequest(taskId)) }); }
+        catch (e) { return runtimeFailure(res, req, e, logger); }
+      }
+      if (req.method === 'POST') {
+        const payload = await readJsonWrite(req, res);
+        if (payload === JSON_WRITE_ERROR) return;
+        try {
+          if (sync) return json(res, req, 200, { ok: true, ...(await runtime.syncPullRequest(taskId)) });
+          return json(res, req, 201, { ok: true, ...(await runtime.createPullRequest(taskId, { title: payload.title ?? null, body: payload.body ?? '', draft: payload.draft === true })) });
+        } catch (e) { return runtimeFailure(res, req, e, logger); }
       }
       return json(res, req, 405, { ok: false, error: 'method not allowed' });
     }

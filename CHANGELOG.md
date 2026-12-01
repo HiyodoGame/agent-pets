@@ -20,6 +20,9 @@
 - **经理流式输出与订阅 CLI 后端**：经理回复支持 OpenAI 兼容 SSE 流式增量（`POST /api/runtime/manager/messages/stream`），控制台直接显示「正在输出」；新增 `claude-cli` 提供方，用本机已安装的 Claude Code CLI（订阅账号）作为经理模型，不需要 API Key；CLI 模式下要求提案输出为可解析的 JSON 代码块，仍只生成提案、不派发。
 - **用量与成本**：运行时在 run 完成/失败时持久化 Agent 上报的总花费与 token（SQLite v7），汇报页新增「用量与成本」卡，可按近 7/30 天查看总费用、token、缓存读取与按 Agent 拆分；明确标注订阅额度不在本机数据内。
 - **可访问性基线**：`text-quaternary` 在浅/深色下提升到 AA 对比度；10px 元信息统一提升到 11px；新增 `npm run check:contrast` 并把对比度门禁接入 CI、Desktop CI 与 Release。今日页把外部会话移到经理/任务之后，设置页把经理配置移到存储之前。
+- **GitHub PR / CI**：待合并任务可推送分支并创建 Pull Request（支持草稿），PR 信息持久化到任务（SQLite v8）；合并面板可同步 PR 状态与 CI 检查（`statusCheckRollup`），PR 合并后任务自动标记为已合并。PR 存在时本地合并、打回与放弃合并会被服务端拒绝，避免绕过 PR。依赖本机已登录的 `gh`。
+- **远程主机 UI**：设置页新增远程 SSH 主机列表（逗号分隔），保存在运行时设置中，下一轮观察自动生效；留空回退 `PETDECK_REMOTE_HOSTS`。主机名仍按白名单校验，拒绝参数注入。
+- **成长成就**：根据完成任务数、连续活跃天数、抚摸次数与等级解锁 6 个成就，桌宠快捷面板显示已解锁徽章；纯逻辑与单测覆盖。
 
 ### 修复
 

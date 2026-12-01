@@ -471,6 +471,7 @@ export function TaskPage() {
           expiresAt={currentMergeAuthorization?.expiresAt ?? null}
           onToken={handleAccepted}
           onChanged={handleDetail}
+          onPrChanged={() => refresh()}
         />
       ) : null}
 

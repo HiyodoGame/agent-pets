@@ -11,7 +11,7 @@ import { t } from '../../i18n/index.ts'
 import { useI18n } from '../../i18n/context.ts'
 import type { PetWindowMode } from '../../desktop/pet-layout'
 import { updatePetSettings, type PetSettings } from '../shared/pet/pet-settings'
-import { awardPetGrowth, awardTaskGrowth } from '../shared/pet/growth.ts'
+import { awardPetGrowth, awardTaskGrowth, unlockedAchievements } from '../shared/pet/growth.ts'
 import { useGrowth } from '../shared/pet/use-growth.ts'
 import { usePetBehavior } from './use-pet-behavior'
 import { beginNativePetDrag, beginPetGesture, confirmPetDrag, endPetGesture, movePetGesture, type PetGesture } from './pet-gesture'
@@ -67,6 +67,7 @@ export function CompactPet({ bridgeError = null }: { bridgeError?: string | null
   const askSession = activeSessions.find((session) => session.ask || session.notify)
   const status: AgentStatus = runtimeRunning > 0 ? 'running' : compactPetStatus(connState, summary)
   const growth = useGrowth()
+  const achievements = unlockedAchievements(growth.state)
   const attention = summary.waiting + summary.stuck
   const hasError = Boolean(bridgeError || desktopError)
   const overlayOpen = expanded || settingsOpen || menu !== null || visibleEvent !== null || hasError
@@ -416,6 +417,16 @@ export function CompactPet({ bridgeError = null }: { bridgeError?: string | null
               {t('growth.tasks', { n: growth.state.tasks })}
             </span>
           </div>
+          {achievements.length > 0 && (
+            <div className="pet-achievements">
+              <span className="pet-task-shortlist-label">{t('growth.achievements')}</span>
+              <ul>
+                {achievements.map((achievement) => (
+                  <li key={achievement.id} title={t(achievement.hintKey)}>{t(achievement.titleKey)}</li>
+                ))}
+              </ul>
+            </div>
+          )}
           {suppressed.length > 0 && (
             <button type="button" className="pet-inbox-button" onClick={() => {
               setActiveEvent(suppressed[0])

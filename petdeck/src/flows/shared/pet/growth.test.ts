@@ -6,6 +6,7 @@ import {
   PET_COOLDOWN_MS,
   TASK_XP,
   addXp,
+  unlockedAchievements,
   awardPet,
   awardTask,
   levelProgress,
@@ -71,4 +72,11 @@ test('loadGrowth/saveGrowth: round-trips and recovers from corrupt data', () => 
   assert.deepEqual(loadGrowth(store), DEFAULTS)
   mem.set(GROWTH_KEY, JSON.stringify({ version: 2, xp: 999 }))
   assert.deepEqual(loadGrowth(store), DEFAULTS, 'unknown schema resets')
+})
+
+test("achievements: unlock from tasks, streak, pets and level", () => {
+  assert.deepEqual(unlockedAchievements(DEFAULTS), [])
+  const state = { ...DEFAULTS, tasks: 10, streakDays: 7, pets: 10, xp: 500 }
+  assert.deepEqual(unlockedAchievements(state).map((item) => item.id).sort(), ["first-task", "ten-tasks", "week-streak", "ten-pets", "level-five"].sort())
+  assert.equal(unlockedAchievements({ ...state, tasks: 50 }).some((item) => item.id === "fifty-tasks"), true)
 })

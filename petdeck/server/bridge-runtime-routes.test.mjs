@@ -51,6 +51,9 @@ function fakeRuntime(overrides = {}) {
     listDecisions: () => [{ id: 'd1' }],
     answerDecision: async (id, payload) => { calls.push(['answerDecision', id, payload]); return { accepted: true }; },
     mergePreviewForTask: async (taskId) => { calls.push(['mergePreviewForTask', taskId]); return { taskId, ready: true }; },
+    getPullRequest: async (taskId) => { calls.push(['getPullRequest', taskId]); return { task: { id: taskId }, pr: { number: 42, state: 'OPEN' } }; },
+    createPullRequest: async (taskId, input) => { calls.push(['createPullRequest', taskId, input]); return { task: { id: taskId }, pr: { number: 42, state: 'OPEN' } }; },
+    syncPullRequest: async (taskId) => { calls.push(['syncPullRequest', taskId]); return { task: { id: taskId }, pr: { number: 42, state: 'MERGED' } }; },
     deleteTask: async (taskId, options) => { calls.push(['deleteTask', taskId, options]); return { ok: true, taskId }; },
     deleteProject: (projectId) => { calls.push(['deleteProject', projectId]); return { ok: true, projectId }; },
     createBackup: () => {
@@ -98,6 +101,7 @@ test('runtime routes: every read endpoint requires the token', async (t) => {
     '/api/runtime/decisions',
     '/api/runtime/backup',
     '/api/runtime/tasks/t1/merge-preview',
+    '/api/runtime/tasks/t1/pull-request',
   ];
   for (const path of reads) {
     const res = await fetch(base + path);
@@ -268,6 +272,23 @@ test('merge preview: guarded GET reaches the runtime, other methods do not', asy
   assert.equal(body.preview.taskId, 't1');
   assert.deepEqual(runtime.calls.at(-1), ['mergePreviewForTask', 't1']);
   assert.equal((await fetch(base + '/api/runtime/tasks/t1/merge-preview', { method: 'POST', headers: AUTH })).status, 405);
+});
+
+test('pull request routes: get, create and sync reach the runtime', async (t) => {
+  const { base, runtime } = await withApp(t);
+  const read = await fetch(base + '/api/runtime/tasks/t1/pull-request', { headers: AUTH });
+  assert.equal(read.status, 200);
+  assert.equal((await read.json()).pr.number, 42);
+  assert.deepEqual(runtime.calls.at(-1), ['getPullRequest', 't1']);
+
+  const create = await fetch(base + '/api/runtime/tasks/t1/pull-request', json('POST', { title: 'PR title', body: 'body', draft: true }));
+  assert.equal(create.status, 201);
+  assert.deepEqual(runtime.calls.at(-1), ['createPullRequest', 't1', { title: 'PR title', body: 'body', draft: true }]);
+
+  const sync = await fetch(base + '/api/runtime/tasks/t1/pull-request/sync', json('POST', {}));
+  assert.equal(sync.status, 200);
+  assert.equal((await sync.json()).pr.state, 'MERGED');
+  assert.deepEqual(runtime.calls.at(-1), ['syncPullRequest', 't1']);
 });
 
 test('lifecycle routes: delete task/project and stream a database backup', async (t) => {

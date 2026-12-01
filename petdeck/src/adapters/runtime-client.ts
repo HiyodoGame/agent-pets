@@ -65,6 +65,9 @@ export interface Task {
   merged_at?: number | null
   reject_count?: number
   merge_token_expires?: number | null
+  pr_url?: string | null
+  pr_number?: number | null
+  pr_state?: string | null
 }
 
 export interface Run {
@@ -118,6 +121,46 @@ export interface MergePreview {
   conflicts: string[]
 }
 
+export interface PullRequestCheck {
+  name: string
+  status: string
+  conclusion: string
+  url: string | null
+}
+
+export interface PullRequestInfo {
+  url: string
+  number: number
+  state: string
+  mergeable: string
+  title: string
+  checks: PullRequestCheck[]
+  summary: { total: number; success: number; failure: number; pending: number }
+}
+
+export interface PullRequestResult {
+  task: Task
+  pr: PullRequestInfo
+}
+
+export async function getPullRequest(taskId: string): Promise<PullRequestResult> {
+  const body = await request<{ ok: true } & PullRequestResult>('/api/runtime/tasks/' + encodeURIComponent(taskId) + '/pull-request', {}, 60_000)
+  const { ok: _ok, ...result } = body
+  return result
+}
+
+export async function createPullRequest(taskId: string, input: { title?: string; body?: string; draft?: boolean } = {}): Promise<PullRequestResult> {
+  const body = await request<{ ok: true } & PullRequestResult>('/api/runtime/tasks/' + encodeURIComponent(taskId) + '/pull-request', jsonInit('POST', input), 120_000)
+  const { ok: _ok, ...result } = body
+  return result
+}
+
+export async function syncPullRequest(taskId: string): Promise<PullRequestResult> {
+  const body = await request<{ ok: true } & PullRequestResult>('/api/runtime/tasks/' + encodeURIComponent(taskId) + '/pull-request/sync', jsonInit('POST', {}), 60_000)
+  const { ok: _ok, ...result } = body
+  return result
+}
+
 export interface TaskDetail {
   task: Task
   project: Project | null
@@ -161,6 +204,7 @@ export interface RuntimeSettings {
   decisionSound: boolean
   agentLimits: Record<string, number>
   agentModels: Record<string, string>
+  remoteHosts: string[]
 }
 
 export interface ManagerProvider {

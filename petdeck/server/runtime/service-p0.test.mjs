@@ -234,6 +234,49 @@ test('manager threads: messages are scoped by project and cancel is a no-op when
   assert.deepEqual(service.cancelManagerMessage(), { cancelled: false });
 });
 
+test('pull requests: push, create, sync merged state and guard local merge', async (t) => {
+  const projectDir = tempDir('pr-proj');
+  const { execFileSync } = await import('node:child_process');
+  execFileSync('git', ['-C', projectDir, 'init', '-q']);
+  execFileSync('git', ['-C', projectDir, 'remote', 'add', 'origin', 'https://github.com/demo/repo.git']);
+  const calls = [];
+  const runner = async (cmd, args, opts) => {
+    calls.push({ cmd, args, opts });
+    if (cmd === 'git') return { status: 0, stdout: '', stderr: '', error: false, summary: '' };
+    if (args.includes('create')) return { status: 0, stdout: 'https://github.com/demo/repo/pull/42\n', stderr: '', error: false, summary: '' };
+    if (args.includes('view')) {
+      return { status: 0, stdout: JSON.stringify({ url: 'https://github.com/demo/repo/pull/42', number: 42, state: 'MERGED', mergeable: 'MERGEABLE', title: 'Demo', statusCheckRollup: [{ name: 'build', status: 'COMPLETED', conclusion: 'SUCCESS', detailsUrl: 'https://ci/1' }] }), stderr: '', error: false, summary: '' };
+    }
+    return { status: 0, stdout: '', stderr: '', error: false, summary: '' };
+  };
+  const dataDir = tempDir('data');
+  const worktreesRoot = tempDir('wt');
+  const service = createRuntimeService({
+    dataDir, worktreesRoot,
+    adapters: new Map([['claude-code', makeAdapter('claude-code', { acceptEdits: 'autoEdits' })]]),
+    supervisor: createScriptedSupervisor().factory,
+    env: {}, commandRunner: runner,
+    logger: { info() {}, warn() {}, error() {}, debug() {}, child() { return this; } },
+  });
+  t.after(async () => { await service.shutdown(); for (const dir of [dataDir, worktreesRoot, projectDir]) fs.rmSync(dir, { recursive: true, force: true }); });
+  const { project } = await service.registerProject({ projectPath: projectDir });
+  const task = service.createTask({ projectId: project.id, title: 'PR task', prompt: 'x' });
+  service.db.updateTask(task.id, { status: 'pending_merge', branch: 'petdeck/pr-task' });
+
+  const created = await service.createPullRequest(task.id, { title: 'PR title', body: 'body' });
+  assert.equal(created.pr.number, 42);
+  assert.equal(service.getTaskDetail(task.id).task.pr_number, 42);
+  assert.ok(calls.some((call) => call.cmd === 'git' && call.args.includes('push')));
+  assert.ok(calls.some((call) => call.cmd === 'gh' && call.args.includes('create')));
+  await assert.rejects(() => service.mergeTask(task.id, { token: 'x' }), (error) => error.code === 'PR_EXISTS');
+
+  const synced = await service.syncPullRequest(task.id);
+  assert.equal(synced.pr.state, 'MERGED');
+  assert.equal(synced.pr.summary.success, 1);
+  assert.equal(service.getTaskDetail(task.id).task.status, 'merged');
+  await assert.rejects(() => service.mergeTask(task.id, { token: 'x' }), (error) => error.code === 'TASK_NOT_PENDING_MERGE' || error.code === 'PR_EXISTS');
+});
+
 test('usage: agent-reported cost and tokens are stored per run and aggregated', async (t) => {
   const { service, supervisor } = makeService(t, [makeAdapter('claude-code', { acceptEdits: 'autoEdits' })]);
   const { project } = await service.registerProject({ projectPath: tempDir('proj') });
@@ -281,4 +324,6 @@ test('per-agent settings: concurrency limits and model overrides reach the adapt
 
   assert.throws(() => service.updateSettings({ agentLimits: { 'agent-a': 9 } }), (error) => error.code === 'INVALID_INPUT');
   assert.throws(() => service.updateSettings({ agentModels: { 'agent-a': 'bad model!' } }), (error) => error.code === 'INVALID_INPUT');
+  assert.deepEqual(service.updateSettings({ remoteHosts: ['me@build-box', 'dev2'] }).remoteHosts, ['me@build-box', 'dev2']);
+  assert.throws(() => service.updateSettings({ remoteHosts: ['-oProxyCommand=bad'] }), (error) => error.code === 'INVALID_INPUT');
 });

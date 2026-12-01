@@ -8,13 +8,13 @@
  * @param {number} now
  * @returns {Promise<{sessions: any[], sources: Record<string, {ok: boolean, lastSeen: number|null, error?: {code: string, message: string}}>, lastGood: Map<string, {at: number, rows: any[]}>, key: string}>}
  */
-export async function pollOnce(adapters, lastGood, now) {
+export async function pollOnce(adapters, lastGood, now, options = {}) {
   const sessions = [];
   const sources = {};
   const lg = new Map(lastGood);
   for (const a of adapters) {
     try {
-      const rows = await a.observe();
+      const rows = await a.observe(a.id === 'remote' && options.remoteHosts !== undefined ? { hosts: options.remoteHosts } : undefined);
       lg.set(a.id, { at: now, rows });
       sources[a.id] = { ok: true, lastSeen: now };
       for (const r of rows) sessions.push({ ...r, stale: false, lastSeen: now });

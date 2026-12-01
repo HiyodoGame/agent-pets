@@ -6,15 +6,19 @@ import {
   addArtifact,
   artifactContentUrl,
   authorizeMerge,
+  createPullRequest,
   getMergePreview,
+  getPullRequest,
   mergeTask,
   rejectTask,
   removeArtifact,
   RuntimeClientError,
+  syncPullRequest,
   type AcceptResult,
   type AgentInfo,
   type Artifact,
   type MergePreview,
+  type PullRequestInfo,
   type Task,
   type TaskDetail,
 } from '../../adapters/runtime-client.ts'
@@ -195,19 +199,26 @@ export function MergePanel({
   expiresAt,
   onToken,
   onChanged,
+  onPrChanged,
 }: {
   task: Task
   token: string | null
   expiresAt: number | null
   onToken: (result: AcceptResult) => void
   onChanged: (detail: TaskDetail) => void
+  onPrChanged?: () => void
 }) {
   const [preview, setPreview] = useState<MergePreview | null>(null)
   const [loading, setLoading] = useState(true)
-  const [busy, setBusy] = useState<'authorize' | 'merge' | 'abandon' | null>(null)
+  const [busy, setBusy] = useState<'authorize' | 'merge' | 'abandon' | 'pr' | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [conflicts, setConflicts] = useState<string[]>([])
   const [expired, setExpired] = useState(false)
+  const [pr, setPr] = useState<PullRequestInfo | null>(null)
+  const [prFormOpen, setPrFormOpen] = useState(false)
+  const [prTitle, setPrTitle] = useState(task.title)
+  const [prBody, setPrBody] = useState(task.summary ?? '')
+  const [prDraft, setPrDraft] = useState(false)
   const revisionRef = useRef(0)
   const currentTaskRef = useRef<string | null>(null)
 
@@ -248,6 +259,46 @@ export function MergePanel({
     const timer = window.setTimeout(() => setExpired(true), remaining)
     return () => window.clearTimeout(timer)
   }, [expiresAt])
+
+  useEffect(() => {
+    if (!task.pr_number) { setPr(null); return }
+    let disposed = false
+    getPullRequest(task.id)
+      .then((result) => { if (!disposed) setPr(result.pr) })
+      .catch((cause) => { if (!disposed) setError(t('console.merge.prFailed', { message: messageOf(cause) })) })
+    return () => { disposed = true }
+  }, [task.id, task.pr_number])
+
+  async function createPr() {
+    if (busy) return
+    setBusy('pr')
+    setError(null)
+    try {
+      const result = await createPullRequest(task.id, { title: prTitle.trim(), body: prBody, draft: prDraft })
+      setPr(result.pr)
+      setPrFormOpen(false)
+      onPrChanged?.()
+    } catch (cause) {
+      setError(t('console.merge.prFailed', { message: messageOf(cause) }))
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  async function syncPr() {
+    if (busy) return
+    setBusy('pr')
+    setError(null)
+    try {
+      const result = await syncPullRequest(task.id)
+      setPr(result.pr)
+      onPrChanged?.()
+    } catch (cause) {
+      setError(t('console.merge.prFailed', { message: messageOf(cause) }))
+    } finally {
+      setBusy(null)
+    }
+  }
 
   const currentPreview = preview?.task_id === task.id ? preview : null
   const previewReady = !loading && currentPreview !== null
@@ -308,6 +359,49 @@ export function MergePanel({
   const dirty = currentPreview ? !currentPreview.working_tree_clean : false
   const wrongBranch = Boolean(currentPreview && currentPreview.current_branch && currentPreview.current_branch !== currentPreview.base_branch)
 
+  if (task.pr_number) {
+    return (
+      <section className="panel-card merge-panel" aria-label={t('console.merge.title')}>
+        <header className="merge-head">
+          <div>
+            <span className="review-kicker"><ShieldCheck aria-hidden="true" />{t('console.merge.prTitle')}</span>
+            <h2>PR #{pr?.number ?? task.pr_number}</h2>
+          </div>
+          <span className="merge-token" data-state={pr?.state ?? task.pr_state ?? 'OPEN'}>{pr?.state ?? task.pr_state ?? 'OPEN'}</span>
+        </header>
+        {!pr ? <p className="preview-muted"><Loader2 className="spin" aria-hidden="true" /> {t('console.merge.prLoading')}</p> : (
+          <>
+            <p className="review-summary">{pr.title}</p>
+            <dl className="merge-facts">
+              <div><dt>{t('console.merge.prState')}</dt><dd>{pr.state || '—'}</dd></div>
+              <div><dt>{t('console.merge.prMergeable')}</dt><dd>{pr.mergeable || '—'}</dd></div>
+              <div><dt>{t('console.merge.prChecks')}</dt><dd>{pr.summary.success}/{pr.summary.total} · {pr.summary.failure} failed · {pr.summary.pending} pending</dd></div>
+            </dl>
+            {pr.checks.length > 0 ? (
+              <ul className="pr-checks">
+                {pr.checks.map((check, index) => (
+                  <li key={check.name + index} data-conclusion={check.conclusion}>
+                    <span>{check.name}</span>
+                    <span>{check.conclusion || check.status || '—'}</span>
+                    {check.url ? <a href={check.url} target="_blank" rel="noreferrer">{t('console.merge.prCheckOpen')}</a> : null}
+                  </li>
+                ))}
+              </ul>
+            ) : <p className="preview-muted">{t('console.merge.prNoChecks')}</p>}
+          </>
+        )}
+        {error ? <p className="form-error" role="alert">{error}</p> : null}
+        <div className="review-actions">
+          {pr ? <a className="button ghost" href={pr.url} target="_blank" rel="noreferrer">{t('console.merge.prOpen')}</a> : null}
+          <button type="button" className="button primary" disabled={busy !== null} onClick={() => void syncPr()}>
+            {busy === 'pr' ? <Loader2 className="spin" aria-hidden="true" /> : <ShieldCheck aria-hidden="true" />}{t('console.merge.prSync')}
+          </button>
+        </div>
+        <p className="settings-note">{t('console.merge.prNote')}</p>
+      </section>
+    )
+  }
+
   return (
     <section className="panel-card merge-panel" aria-label={t('console.merge.title')}>
       <header className="merge-head">
@@ -340,6 +434,30 @@ export function MergePanel({
       {wrongBranch ? <p className="console-banner">{t('console.merge.wrongBranch')}</p> : null}
       {currentPreview && !blocked && !dirty && !wrongBranch ? <p className="merge-ok">{t('console.merge.cleanHint')}</p> : null}
       {error ? <p className="form-error" role="alert">{error}</p> : null}
+      <div className="pr-create">
+        <button type="button" className="button ghost small" disabled={busy !== null} onClick={() => setPrFormOpen((value) => !value)}>
+          {prFormOpen ? t('console.merge.prCancel') : t('console.merge.prCreate')}
+        </button>
+        {prFormOpen ? (
+          <div className="pr-create-form">
+            <label className="field">
+              <span>{t('console.merge.prFieldTitle')}</span>
+              <input value={prTitle} maxLength={200} onChange={(event) => setPrTitle(event.target.value)} />
+            </label>
+            <label className="field">
+              <span>{t('console.merge.prFieldBody')}</span>
+              <textarea rows={4} value={prBody} onChange={(event) => setPrBody(event.target.value)} />
+            </label>
+            <label className="toggle-row">
+              <input className="pd-switch" type="checkbox" checked={prDraft} onChange={(event) => setPrDraft(event.target.checked)} />
+              <span>{t('console.merge.prDraft')}</span>
+            </label>
+            <button type="button" className="button primary small" disabled={busy !== null || !prTitle.trim()} onClick={() => void createPr()}>
+              {busy === 'pr' ? <Loader2 className="spin" aria-hidden="true" /> : null}{t('console.merge.prSubmit')}
+            </button>
+          </div>
+        ) : null}
+      </div>
       <div className="review-actions">
         <button type="button" className="button ghost" disabled={busy !== null} onClick={() => void abandon()}>
           {busy === 'abandon' ? <Loader2 className="spin" aria-hidden="true" /> : null}{t('console.merge.abandon')}
