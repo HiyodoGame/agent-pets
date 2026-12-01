@@ -4,6 +4,21 @@
 
 ## [未发布]
 
+## [1.0.0-rc.1] — 2026-12-01
+
+### 新增
+
+- **密钥加固**：经理 API 密钥改用 Windows DPAPI（CurrentUser）加密后存入本机 SQLite，密文带 `dpapi:v1:` 前缀；启动时自动把历史明文迁移为密文，内存只缓存明文，保存模型/温度等未触及密钥的字段不会重新加密。DPAPI 不可用时降级明文并在设置页运行状态卡标注「未加密」；密文无法解密时保留原值、提示重填且不影响启动。未引入 koffi 等原生依赖，调用系统 PowerShell 完成加解密，日志与诊断包不输出密钥。
+- **内置 Node 运行时**：安装包自带官方未修改的 Node.js **v24.18.0** Windows x64 运行时（MIT），干净机器不再需要预装 Node。`scripts/fetch-node.mjs` 按官方 `SHASUMS256.txt` 校验后解出 `node.exe`，版本与哈希记录在 `node-runtime.json`；`LICENSE` 与 `THIRD_PARTY_LICENSES` 全文随包，设置页「运行状态」新增许可入口。bridge 启动优先使用内置运行时，release 绝不回退 PATH；内置运行时缺失、无法启动或版本过低时提示「安装可能不完整/已损坏」而非要求安装 Node，开发态才回退系统 Node。CI 缓存并校验下载产物、构建后核对 `node.exe`。NSIS 安装包 29.66 MB（v0.2.0 为 7.8 MB，增量 22.2 MB），安装后主占用 107.0 MB。
+- **只读观察**：新增 `GET /api/observe/sessions` 聚合 Cursor / DSH / ZCode / Gemini / Kimi 等 observe-only 会话（标题、项目、来源、最近活动、状态 running/idle/error）与 `GET /api/observe/sessions/:agent/:session/transcript` 只读转录；今日页新增「观察中的会话」区（最多 5 条 + 查看全部，抽屉展示最近 20 条脱敏转录），Agents 页观察型卡片显示最近写入、解析成功/失败计数与最近错误。观察会话不进任务板、验收、合并与汇报统计；隐藏推理与工具调用不进入转录。
+- **本地文件日志**：bridge 以结构化 JSON 行写入 `<数据目录>/logs/petdeck-YYYY-MM-DD.log`，按天与 5 MB 轮转、保留 7 天；记录启动/关闭、任务生命周期（发起、完成、失败、停止、验收、打回、合并、清理、决策）与进程退出码，写入前按键名脱敏，不含提示词全文、密钥与 token。生产包另把 sidecar 的 stdout/stderr 落到 `%APPDATA%/PetDeck/logs/sidecar-*.log`，「Node 未安装」「脚本缺失」「端口占用」等启动失败也有记录。
+- **运行状态与诊断包**：设置页新增「运行状态」卡（版本、Node、端口、数据库版本、运行时长、数据与日志目录可复制、Agent 探测表、重启本地服务）与「导出诊断包」（自写 ZIP，白名单字段 + 密钥掩码，含环境信息与最近 7 天日志）；新增 `GET /api/runtime/status` 深探测与 `POST /api/diagnostics/export`，托盘增加「本地服务」状态项与「重启本地服务」。
+- **性能与可访问性**：任务页事件流改为 2000 条内存窗口 + 服务端 `?before=` 分页，SSE 事件按 50 ms 合批并 `memo` 事件行，向历史滚动时保持视口位置、离开底部时新事件进入缓冲并提示条数；任务板与产物网格启用 `contain`，事件行 `content-visibility: auto`。新增焦点陷阱（新建项目/新建任务）、任务状态 `aria-live` 播报与减弱动效覆盖桌宠及面板动画；补《无障碍检查表》与 `scripts/seed-events.mjs` 体检脚本。
+- **更新流程**：设置页新增「关于与更新」卡：当前版本、检查更新、可用版本与更新说明、下载进度条、「安装并重启」，并在有任务运行时提醒（不强制）。更新失败按网络不可达 / 签名校验失败 / 磁盘写入失败给出可读文案与重试入口，原始错误同时写入 sidecar 日志（`update.*`）。
+- **发布自检**：新增 `npm run release:check`，发布后拉取真实 `latest.json` 校验结构、签名长度与版本号一致性；`docs/自动更新与签名.md` 补齐 tag 前检查、tag 后核对、回滚与失败分类四段清单。
+- **崩溃恢复**：本地服务崩溃或被杀后重启，运行中的任务与 run 如实标记中断（`bridge-restarted`）并保留会话，任务页与今日页显示中断横幅，可一键「继续（同一会话）」或放弃本次；未捕获异常写 `crash-<时间>.json`（错误栈、最近 50 行日志、活跃任务）供下次启动提示。数据库启动时 `PRAGMA quick_check` 校验，损坏则整库备份为 `.bak-<时间>` 并重建，设置页显示备份路径。修复重启后排队任务永久卡住：`queued` 不再被改写，启动即按并发上限自动派发；启动后延迟清理「已摘注册只剩目录」的残留 worktree。
+- **存储占用与清理**：设置页新增「存储」卡显示日志、运行记录、产物、数据库占用与最早记录，并可清理超过 30 天未更新的运行记录（`GET /api/storage`、`POST /api/storage/cleanup`；任务与事件索引保留在数据库中）。
+
 ### 变更
 
 - **权限标签与实际行为对齐**：运行时 Agent 现在向控制台暴露 `permissionModeSemantics`（ask / autoEdits / autoAll / bypass / plan）。Kimi Code 与 opencode 的唯一模式不再显示为「每次询问」，而是「自动执行全部工具（不逐次询问）」；Claude 的「自动接受编辑」也会明确标注会直接写入。非 git 项目没有 worktree 隔离，任何会自动写入的模式（acceptEdits / autoAll / bypass）在创建和启动时都要求显式风险确认，服务端以 `UNISOLATED_APPROVAL_REQUIRED` 拒绝未确认的运行，并把确认记录到任务上；新任务对话框和提案派发都会先展示风险并二次确认。
@@ -26,6 +41,17 @@
 
 ### 修复
 
+- **清理不再静默丢弃未合并提交**：清理 worktree 前先判断任务分支是否已合入目标分支。仍有未合并提交时（放弃合并或已停止的任务常见），服务端返回 409 `TASK_BRANCH_UNMERGED` 并附带分支、目标分支与提交列表，界面在第二个确认框中明确列出这些提交后才以 `discard` 强制删除；取消则 worktree、分支和提交全部保留。合并状态无法确认时退化为 `git branch -d`，由 Git 自身拒绝未合并分支，不再无条件使用 `-D`。
+- **跨平台与崩溃恢复修复**：观察会话与 Kimi Code v2 的项目名在 Windows 路径被 POSIX 进程读取时仍取最后一级目录；Windows CLI shim 解析在非 Windows 主机（CI）上也能还原 `%dp0%` 路径；同一毫秒内的两次崩溃报告不再互相覆盖；崩溃恢复启动清理残留 worktree 改读 `projects.path`（此前读取不存在的 `project_path`，导致残留目录不会被清理）；判断 worktree 是否仍被 git 注册前先解析真实路径，兼容 Windows 8.3 短路径。
+- **真机验收修复**：诊断包脱敏不再把 `secrets`、`apiKeySet` 这类元数据键当成凭据（只按 `token/password/apikey/privatekey/secret` 等后缀与 `authorization/credential` 判断，对象不再取 `[object Object]` 末四位）；内置 Node 缺失时 `bridge_config` 不再自动反复重启，只有用户显式「重启本地服务」才重试；本地服务重启/重连后广播配置变更，数据层丢弃指向旧端口/旧 token 的 EventSource 并立即重订阅；设置页运行状态卡在重启后按 400 ms 重试 10 次，不再停在「Failed to fetch」；生产包通过 `PETDECK_APP_VERSION` 注入版本，`/api/health` 与 bridge 日志不再出现 `version:null`；「最早一份」存储文案不再显示字面量 `{when}`。
+- **W8 从零安装验收**：按用户手册用最新 NSIS（31,109,728 B）在隔离目录静默安装、独立 `APPDATA`/`LOCALAPPDATA` 首启，走通登记项目→新建任务→opencode 运行→验收→合并→清理→生成日报→导出诊断包；任务 21 s、产物 w8.txt 21 B、合并 commit `2a3f086`、清理后只剩 master，诊断包 6 文件且无密钥/prompt。期间修复界面反复离线：bridge 每 5 s 的观察扫描会同步占住事件循环 1.5–3.0 s，与 health tick 相位锁定，`fetchHealth` 超时由 1.5 s 放宽到 5 s，重建后 32 s 内 health 全部 200、顶栏保持「实时」。
+- **密钥与交付保护**：自定义经理端点不再隐式继承并外发 `OPENAI_API_KEY`；Git worktree 查询失败不再被当作未注册目录递归删除；自动提交失败会阻断验收并保留交付，含未提交文件的任务不能验收、合并或清理；merge 与 reject/重新授权/放弃合并串行化；工件路径增加 realpath 边界，阻止符号链接或 junction 指向工作区外。
+- **运行时与 bridge 可靠性**：过期决策不再接受迟到答案并启动新 run；最新 run 已完成但进程退出前崩溃的任务恢复为待验收而非已停止；Windows 退出/重启清理完整进程树，POSIX supervisor 使用进程组终止；bridge 正确关闭 SSE、轮询和 OpenCode watcher，任务 SSE 支持多页追赶、`Last-Event-ID` 与慢消费者上限；非对象 JSON 返回 400，CLI 输出跨 chunk UTF-8 不再乱码；远程 SSH 按主机保留 stale，远程会话重新进入只读观察面板。生产真机还发现 OpenCode 在 Windows 会信任继承的 `PWD` 而非仅使用 spawn `cwd`：从仓库目录启动 PetDeck 时工具可能写回该仓库；supervisor 现在统一同步 `PWD/OLDPWD` 到任务 worktree，并用真实 CLI 只读 `pwd` 探针验证修复前后目录。
+- **前端状态与交互**：任务详情、历史分页和轮询增加 task 代次与防重入，旧响应不能串入新任务；DND 同批多个拍板请求逐条补提示；当前注入契约不支持原会话 resume 时明确显示为「新接力」而不污染原线程；合并 preview 未就绪不可授权，任务切换隔离 token/preview；创建中的对话框不能伪装取消；面板隐藏/归档选择本地持久化，复制失败、清理确认与输入标签补齐。
+- **桌面与发布链路**：发布版 bridge 脚本缺失在 spawn 前明确报错，Windows verbatim UNC 路径正确转换，启动增加健康就绪检查，生产 WebView 启用严格 CSP；Release 改为版本门禁→本地 CLI 构建签名→安装包内容与 Minisign 验签→本地 manifest 校验→上传草稿，人工核对后才公开发布，Desktop CI 增加真实 NSIS 静默安装内容检查。
+- **依赖与首屏性能**：通过 lockfile override 将 `diff` / `katex` 提升到安全修补版本；控制台改为路由级按需加载，避免手工 vendor 分组造成的生产初始化回归。
+- **启动清扫不再误判为崩溃**：延迟 1.5 s 的残留 worktree 清扫在数据库已被关闭（statement finalized）时改为记一条 `worktree.sweep_failed` 并返回，调用点也不再 `void` 一个可能 reject 的 Promise。此前该竞态会产生 unhandledRejection，而 bridge 把它当崩溃写现场并退出；CI 上以 `service-recovery.test.mjs` 的异步活动断言暴露，已补回归用例。
+
 - **观察状态与外部会话可见性**：`/api/observe/sessions` 现在包含外部 Claude/Codex/opencode 会话，只排除已被运行时任务接管的会话；今日页外部会话区按近 24 小时活跃过滤，避免过期会话占据首屏。
 - **验收/删除保护**：删除任务与移除项目都在服务端校验状态与引用，未合并分支仍要求二次 `discard` 确认；失败任务现在可以清理 worktree，不再永久占用磁盘。
 - **数据库版本升级到 5**：`tasks` 新增 `acceptance` 与 `allow_unisolated` 列，启动时自动迁移；旧任务按「无独立验收标准、未确认无隔离运行」处理，下次启动会自动要求确认。
@@ -39,41 +65,10 @@
 - **控件与走查**：新增主题化细滚动条与统一 `.pd-switch` 开关（修正选中态滑块不对称）；修复浅色主题下观察卡片悬停变暗、更新进度条轨道深浅语义相反、浅色小字对比度不足、窄窗口顶部留白过多等走查问题。
 - **依赖安全**：`sparkdesign` 传递的 `i18next` 通过 lockfile override 提升到 26.7.2（GHSA-6jcc-5g8w-32mx 原型链 DoS，影响 `<26.3.4`），`npm audit` 归零；核查构建产物不含 i18next 核心，本应用也未调用 `addResourceBundle`。
 
-### 修复
-
 - **观察状态误报**：`kimi-code` 把 4 天前被中断的 turn（wire 最后是 `llm.request`，没有 `turn.ended`）永久显示为「运行中」；`opencode` 把 v2 的 `outcome`（上一轮结果）当成当前状态，正在执行的会话反而显示「已完成」。前者改用 wire 写入时间做时效判定，后者先看 `time.busy > time.idle` 与 SSE 执行集，再看历史 outcome。claude/codex 存在同样的潜在问题，一并加上时效判定。
 - **暂停/继续从未真正生效**：`server/runtime/process-control.mjs` 经 `-Command -` 把脚本从 stdin 交给 Windows PowerShell 5.1，脚本里的 C# here-string 吞掉剩余输入后以 exit 0 提前结束，任务会被标成「已暂停」而 Agent 进程继续运行。改用 `-EncodedCommand`（UTF-16LE + Base64）执行同一脚本，并用真实 `node.exe` 进程树验证：挂起后两个 900 ms 窗口 CPU 时间均为 0，恢复后回到满核；不存在的 PID 由 exit 0 误报改为 `control-failed`，同时过滤 PowerShell 的 CLIXML stderr 噪声。补 `process-control` 与 `supervisor` 单测（此前函数覆盖为 0）。
 - **错误态与加载**：运行时页面统一使用本地化错误文案，不再直接显示英文 `Failed to fetch` 或服务端英文消息；设置页调度卡与经理卡在加载失败时显示可读错误与「重试」，不再永久停在「加载中」；经理输入框补充可访问名称与 Ctrl+Enter 说明。
 - **深链**：桌宠/托盘的会话目标跳转到「今日」并自动打开对应观察抽屉（`/today?observe=`）；旧 `/panel`、`/relay`、`/connect`、`/pet` 地址安全回落到今日。
-
-## [1.0.0-rc.1] — 2026-11-24
-
-### 新增
-
-- **密钥加固**：经理 API 密钥改用 Windows DPAPI（CurrentUser）加密后存入本机 SQLite，密文带 `dpapi:v1:` 前缀；启动时自动把历史明文迁移为密文，内存只缓存明文，保存模型/温度等未触及密钥的字段不会重新加密。DPAPI 不可用时降级明文并在设置页运行状态卡标注「未加密」；密文无法解密时保留原值、提示重填且不影响启动。未引入 koffi 等原生依赖，调用系统 PowerShell 完成加解密，日志与诊断包不输出密钥。
-- **内置 Node 运行时**：安装包自带官方未修改的 Node.js **v24.18.0** Windows x64 运行时（MIT），干净机器不再需要预装 Node。`scripts/fetch-node.mjs` 按官方 `SHASUMS256.txt` 校验后解出 `node.exe`，版本与哈希记录在 `node-runtime.json`；`LICENSE` 与 `THIRD_PARTY_LICENSES` 全文随包，设置页「运行状态」新增许可入口。bridge 启动优先使用内置运行时，release 绝不回退 PATH；内置运行时缺失、无法启动或版本过低时提示「安装可能不完整/已损坏」而非要求安装 Node，开发态才回退系统 Node。CI 缓存并校验下载产物、构建后核对 `node.exe`。NSIS 安装包 29.66 MB（v0.2.0 为 7.8 MB，增量 22.2 MB），安装后主占用 107.0 MB。
-- **只读观察**：新增 `GET /api/observe/sessions` 聚合 Cursor / DSH / ZCode / Gemini / Kimi 等 observe-only 会话（标题、项目、来源、最近活动、状态 running/idle/error）与 `GET /api/observe/sessions/:agent/:session/transcript` 只读转录；今日页新增「观察中的会话」区（最多 5 条 + 查看全部，抽屉展示最近 20 条脱敏转录），Agents 页观察型卡片显示最近写入、解析成功/失败计数与最近错误。观察会话不进任务板、验收、合并与汇报统计；隐藏推理与工具调用不进入转录。
-- **本地文件日志**：bridge 以结构化 JSON 行写入 `<数据目录>/logs/petdeck-YYYY-MM-DD.log`，按天与 5 MB 轮转、保留 7 天；记录启动/关闭、任务生命周期（发起、完成、失败、停止、验收、打回、合并、清理、决策）与进程退出码，写入前按键名脱敏，不含提示词全文、密钥与 token。生产包另把 sidecar 的 stdout/stderr 落到 `%APPDATA%/PetDeck/logs/sidecar-*.log`，「Node 未安装」「脚本缺失」「端口占用」等启动失败也有记录。
-- **运行状态与诊断包**：设置页新增「运行状态」卡（版本、Node、端口、数据库版本、运行时长、数据与日志目录可复制、Agent 探测表、重启本地服务）与「导出诊断包」（自写 ZIP，白名单字段 + 密钥掩码，含环境信息与最近 7 天日志）；新增 `GET /api/runtime/status` 深探测与 `POST /api/diagnostics/export`，托盘增加「本地服务」状态项与「重启本地服务」。
-- **性能与可访问性**：任务页事件流改为 2000 条内存窗口 + 服务端 `?before=` 分页，SSE 事件按 50 ms 合批并 `memo` 事件行，向历史滚动时保持视口位置、离开底部时新事件进入缓冲并提示条数；任务板与产物网格启用 `contain`，事件行 `content-visibility: auto`。新增焦点陷阱（新建项目/新建任务）、任务状态 `aria-live` 播报与减弱动效覆盖桌宠及面板动画；补《无障碍检查表》与 `scripts/seed-events.mjs` 体检脚本。
-- **更新流程**：设置页新增「关于与更新」卡：当前版本、检查更新、可用版本与更新说明、下载进度条、「安装并重启」，并在有任务运行时提醒（不强制）。更新失败按网络不可达 / 签名校验失败 / 磁盘写入失败给出可读文案与重试入口，原始错误同时写入 sidecar 日志（`update.*`）。
-- **发布自检**：新增 `npm run release:check`，发布后拉取真实 `latest.json` 校验结构、签名长度与版本号一致性；`docs/自动更新与签名.md` 补齐 tag 前检查、tag 后核对、回滚与失败分类四段清单。
-- **崩溃恢复**：本地服务崩溃或被杀后重启，运行中的任务与 run 如实标记中断（`bridge-restarted`）并保留会话，任务页与今日页显示中断横幅，可一键「继续（同一会话）」或放弃本次；未捕获异常写 `crash-<时间>.json`（错误栈、最近 50 行日志、活跃任务）供下次启动提示。数据库启动时 `PRAGMA quick_check` 校验，损坏则整库备份为 `.bak-<时间>` 并重建，设置页显示备份路径。修复重启后排队任务永久卡住：`queued` 不再被改写，启动即按并发上限自动派发；启动后延迟清理「已摘注册只剩目录」的残留 worktree。
-- **存储占用与清理**：设置页新增「存储」卡显示日志、运行记录、产物、数据库占用与最早记录，并可清理超过 30 天未更新的运行记录（`GET /api/storage`、`POST /api/storage/cleanup`；任务与事件索引保留在数据库中）。
-
-### 修复
-
-- **清理不再静默丢弃未合并提交**：清理 worktree 前先判断任务分支是否已合入目标分支。仍有未合并提交时（放弃合并或已停止的任务常见），服务端返回 409 `TASK_BRANCH_UNMERGED` 并附带分支、目标分支与提交列表，界面在第二个确认框中明确列出这些提交后才以 `discard` 强制删除；取消则 worktree、分支和提交全部保留。合并状态无法确认时退化为 `git branch -d`，由 Git 自身拒绝未合并分支，不再无条件使用 `-D`。
-- **跨平台与崩溃恢复修复**：观察会话与 Kimi Code v2 的项目名在 Windows 路径被 POSIX 进程读取时仍取最后一级目录；Windows CLI shim 解析在非 Windows 主机（CI）上也能还原 `%dp0%` 路径；同一毫秒内的两次崩溃报告不再互相覆盖；崩溃恢复启动清理残留 worktree 改读 `projects.path`（此前读取不存在的 `project_path`，导致残留目录不会被清理）；判断 worktree 是否仍被 git 注册前先解析真实路径，兼容 Windows 8.3 短路径。
-- **真机验收修复**：诊断包脱敏不再把 `secrets`、`apiKeySet` 这类元数据键当成凭据（只按 `token/password/apikey/privatekey/secret` 等后缀与 `authorization/credential` 判断，对象不再取 `[object Object]` 末四位）；内置 Node 缺失时 `bridge_config` 不再自动反复重启，只有用户显式「重启本地服务」才重试；本地服务重启/重连后广播配置变更，数据层丢弃指向旧端口/旧 token 的 EventSource 并立即重订阅；设置页运行状态卡在重启后按 400 ms 重试 10 次，不再停在「Failed to fetch」；生产包通过 `PETDECK_APP_VERSION` 注入版本，`/api/health` 与 bridge 日志不再出现 `version:null`；「最早一份」存储文案不再显示字面量 `{when}`。
-- **W8 从零安装验收**：按用户手册用最新 NSIS（31,109,728 B）在隔离目录静默安装、独立 `APPDATA`/`LOCALAPPDATA` 首启，走通登记项目→新建任务→opencode 运行→验收→合并→清理→生成日报→导出诊断包；任务 21 s、产物 w8.txt 21 B、合并 commit `2a3f086`、清理后只剩 master，诊断包 6 文件且无密钥/prompt。期间修复界面反复离线：bridge 每 5 s 的观察扫描会同步占住事件循环 1.5–3.0 s，与 health tick 相位锁定，`fetchHealth` 超时由 1.5 s 放宽到 5 s，重建后 32 s 内 health 全部 200、顶栏保持「实时」。
-- **密钥与交付保护**：自定义经理端点不再隐式继承并外发 `OPENAI_API_KEY`；Git worktree 查询失败不再被当作未注册目录递归删除；自动提交失败会阻断验收并保留交付，含未提交文件的任务不能验收、合并或清理；merge 与 reject/重新授权/放弃合并串行化；工件路径增加 realpath 边界，阻止符号链接或 junction 指向工作区外。
-- **运行时与 bridge 可靠性**：过期决策不再接受迟到答案并启动新 run；最新 run 已完成但进程退出前崩溃的任务恢复为待验收而非已停止；Windows 退出/重启清理完整进程树，POSIX supervisor 使用进程组终止；bridge 正确关闭 SSE、轮询和 OpenCode watcher，任务 SSE 支持多页追赶、`Last-Event-ID` 与慢消费者上限；非对象 JSON 返回 400，CLI 输出跨 chunk UTF-8 不再乱码；远程 SSH 按主机保留 stale，远程会话重新进入只读观察面板。生产真机还发现 OpenCode 在 Windows 会信任继承的 `PWD` 而非仅使用 spawn `cwd`：从仓库目录启动 PetDeck 时工具可能写回该仓库；supervisor 现在统一同步 `PWD/OLDPWD` 到任务 worktree，并用真实 CLI 只读 `pwd` 探针验证修复前后目录。
-- **前端状态与交互**：任务详情、历史分页和轮询增加 task 代次与防重入，旧响应不能串入新任务；DND 同批多个拍板请求逐条补提示；当前注入契约不支持原会话 resume 时明确显示为「新接力」而不污染原线程；合并 preview 未就绪不可授权，任务切换隔离 token/preview；创建中的对话框不能伪装取消；面板隐藏/归档选择本地持久化，复制失败、清理确认与输入标签补齐。
-- **桌面与发布链路**：发布版 bridge 脚本缺失在 spawn 前明确报错，Windows verbatim UNC 路径正确转换，启动增加健康就绪检查，生产 WebView 启用严格 CSP；Release 改为版本门禁→本地 CLI 构建签名→安装包内容与 Minisign 验签→本地 manifest 校验→上传草稿，人工核对后才公开发布，Desktop CI 增加真实 NSIS 静默安装内容检查。
-- **依赖与首屏性能**：通过 lockfile override 将 `diff` / `katex` 提升到安全修补版本；控制台改为路由级按需加载，避免手工 vendor 分组造成的生产初始化回归。
-- **启动清扫不再误判为崩溃**：延迟 1.5 s 的残留 worktree 清扫在数据库已被关闭（statement finalized）时改为记一条 `worktree.sweep_failed` 并返回，调用点也不再 `void` 一个可能 reject 的 Promise。此前该竞态会产生 unhandledRejection，而 bridge 把它当崩溃写现场并退出；CI 上以 `service-recovery.test.mjs` 的异步活动断言暴露，已补回归用例。
-
 
 ### 文档
 
