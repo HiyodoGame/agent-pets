@@ -30,6 +30,15 @@ jobs:
       - name: Build
         working-directory: petdeck
         run: npm run build
+      - name: Contrast gate (WCAG AA)
+        working-directory: petdeck
+        run: npm run check:contrast
+      - name: Install Playwright Chromium
+        working-directory: petdeck
+        run: npx playwright install --with-deps chromium
+      - name: UI smoke (demo mode)
+        working-directory: petdeck
+        run: npm run test:e2e
       - name: Lint
         working-directory: petdeck
         run: npx oxlint src server

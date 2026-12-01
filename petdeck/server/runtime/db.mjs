@@ -7,7 +7,7 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 
-export const SCHEMA_VERSION = 5;
+export const SCHEMA_VERSION = 7;
 
 export function resolveDataDir(env = process.env) {
   if (env.PETDECK_DATA_DIR) return path.resolve(env.PETDECK_DATA_DIR);
@@ -31,7 +31,7 @@ const TASK_FIELDS = new Set([
   'summary', 'last_feedback', 'reviewed_at', 'merged_at', 'merge_token', 'merge_token_expires',
   'reject_count', 'updated_at',
 ]);
-const RUN_FIELDS = new Set(['session_id', 'pid', 'status', 'ended_at', 'exit_code', 'error']);
+const RUN_FIELDS = new Set(['session_id', 'pid', 'status', 'ended_at', 'exit_code', 'error', 'cost_usd', 'tokens_in', 'tokens_out', 'tokens_cache']);
 const DECISION_FIELDS = new Set(['status', 'answer', 'answered_at', 'expires_at']);
 const ARTIFACT_FIELDS = new Set(['name', 'kind', 'mime', 'bytes']);
 const PROPOSAL_FIELDS = new Set(['project_id', 'title', 'summary', 'status', 'items_json', 'task_ids_json', 'confirmed_at', 'updated_at']);
@@ -153,7 +153,11 @@ function migrate(db) {
       started_at INTEGER NOT NULL,
       ended_at INTEGER,
       exit_code INTEGER,
-      error TEXT
+      error TEXT,
+      cost_usd REAL,
+      tokens_in INTEGER,
+      tokens_out INTEGER,
+      tokens_cache INTEGER
     );
     CREATE TABLE IF NOT EXISTS events (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -223,6 +227,7 @@ function migrate(db) {
       role TEXT NOT NULL,
       content TEXT NOT NULL,
       proposal_id TEXT,
+      project_id TEXT,
       meta_json TEXT NOT NULL DEFAULT '{}',
       created_at INTEGER NOT NULL
     );
@@ -255,6 +260,15 @@ function migrate(db) {
     CREATE INDEX IF NOT EXISTS idx_reports_date ON reports(report_date DESC, updated_at DESC);
     PRAGMA user_version = ${SCHEMA_VERSION};
   `);
+  // v5 -> v6: manager conversations are scoped by project.
+  const managerColumns = new Set(db.prepare('PRAGMA table_info(manager_messages)').all().map((c) => c.name));
+  if (!managerColumns.has('project_id')) db.exec('ALTER TABLE manager_messages ADD COLUMN project_id TEXT');
+  // v6 -> v7: persist agent-reported usage/cost per run for the usage view.
+  const runColumns = new Set(db.prepare('PRAGMA table_info(runs)').all().map((c) => c.name));
+  if (!runColumns.has('cost_usd')) db.exec('ALTER TABLE runs ADD COLUMN cost_usd REAL');
+  if (!runColumns.has('tokens_in')) db.exec('ALTER TABLE runs ADD COLUMN tokens_in INTEGER');
+  if (!runColumns.has('tokens_out')) db.exec('ALTER TABLE runs ADD COLUMN tokens_out INTEGER');
+  if (!runColumns.has('tokens_cache')) db.exec('ALTER TABLE runs ADD COLUMN tokens_cache INTEGER');
 }
 
 function createStore(db) {
@@ -279,6 +293,7 @@ function createStore(db) {
     `),
     getRun: db.prepare('SELECT * FROM runs WHERE id = ?'),
     runsByTask: db.prepare('SELECT * FROM runs WHERE task_id = ? ORDER BY started_at ASC'),
+    runsSince: db.prepare('SELECT r.*, t.agent AS agent FROM runs r JOIN tasks t ON t.id = r.task_id WHERE r.started_at >= ? ORDER BY r.started_at ASC'),
     insertEvent: db.prepare('INSERT INTO events (task_id, run_id, type, ts, payload_json) VALUES (?, ?, ?, ?, ?)'),
     eventsByTask: db.prepare('SELECT * FROM events WHERE task_id = ? AND id > ? ORDER BY id ASC LIMIT ?'),
     eventsBefore: db.prepare('SELECT * FROM events WHERE task_id = ? AND id < ? ORDER BY id DESC LIMIT ?'),
@@ -300,8 +315,9 @@ function createStore(db) {
     getArtifact: db.prepare('SELECT * FROM artifacts WHERE id = ?'),
     artifactsByTask: db.prepare('SELECT * FROM artifacts WHERE task_id = ? ORDER BY created_at ASC'),
     deleteArtifact: db.prepare('DELETE FROM artifacts WHERE id = ?'),
-    insertManagerMessage: db.prepare('INSERT INTO manager_messages (id, role, content, proposal_id, meta_json, created_at) VALUES (?, ?, ?, ?, ?, ?)'),
+    insertManagerMessage: db.prepare('INSERT INTO manager_messages (id, role, content, proposal_id, project_id, meta_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)'),
     managerMessages: db.prepare('SELECT * FROM manager_messages ORDER BY created_at DESC LIMIT ?'),
+    managerMessagesByProject: db.prepare('SELECT * FROM manager_messages WHERE project_id = ? OR project_id IS NULL ORDER BY created_at DESC LIMIT ?'),
     clearManagerMessages: db.prepare('DELETE FROM manager_messages'),
     insertProposal: db.prepare("INSERT INTO proposals (id, project_id, title, summary, status, items_json, task_ids_json, created_at, updated_at, confirmed_at) VALUES (?, ?, ?, ?, ?, ?, '[]', ?, ?, NULL)"),
     getProposal: db.prepare('SELECT * FROM proposals WHERE id = ?'),
@@ -373,6 +389,7 @@ function createStore(db) {
     },
     getRun(id) { return getRow(q.getRun, id) ?? null; },
     listRuns(taskId) { return allRows(q.runsByTask, taskId); },
+    listRunsSince(start) { return allRows(q.runsSince, start); },
     updateRun(id, patch) {
       const keys = Object.keys(patch).filter((k) => RUN_FIELDS.has(k));
       if (!keys.length) return this.getRun(id);
@@ -477,13 +494,14 @@ function createStore(db) {
     },
     deleteArtifact(id) { q.deleteArtifact.run(id); },
 
-    insertManagerMessage({ role, content, proposalId = null, meta = {} }) {
+    insertManagerMessage({ role, content, proposalId = null, projectId = null, meta = {} }) {
       const id = makeId();
-      q.insertManagerMessage.run(id, role, content, proposalId, JSON.stringify(meta ?? {}), nowMs());
+      q.insertManagerMessage.run(id, role, content, proposalId, projectId, JSON.stringify(meta ?? {}), nowMs());
       return this.listManagerMessages({ limit: 500 }).find((m) => m.id === id) ?? null;
     },
-    listManagerMessages({ limit = 100 } = {}) {
-      return allRows(q.managerMessages, Math.max(1, Math.min(500, limit))).reverse();
+    listManagerMessages({ limit = 100, projectId = null } = {}) {
+      const capped = Math.max(1, Math.min(500, limit));
+      return (projectId ? allRows(q.managerMessagesByProject, projectId, capped) : allRows(q.managerMessages, capped)).reverse();
     },
     clearManagerMessages() { q.clearManagerMessages.run(); },
 

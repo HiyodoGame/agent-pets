@@ -33,11 +33,12 @@ function clipValue(value, depth = 0) {
   return out;
 }
 
-export function buildArgs({ prompt, sessionId = null, permissionMode = DEFAULT_PERMISSION_MODE } = {}) {
+export function buildArgs({ prompt, sessionId = null, permissionMode = DEFAULT_PERMISSION_MODE, model = null } = {}) {
   const mode = PERMISSION_MODES.includes(permissionMode) ? permissionMode : DEFAULT_PERMISSION_MODE;
   if (typeof prompt !== 'string' || !prompt.trim()) throw new Error('prompt is required');
   const args = ['-p', '--verbose', '--output-format', 'stream-json', '--permission-mode', mode];
   if (sessionId) args.push('--resume', String(sessionId));
+  if (model) args.push('--model', guardDash(String(model)));
   args.push(guardDash(prompt));
   return args;
 }
@@ -165,6 +166,7 @@ export const capabilities = {
   resume: true,
   suspend: true,
   decisions: true,
+  modelConfig: true,
   permissionModes: PERMISSION_MODES,
   permissionModeSemantics: permissionSemantics,
 };

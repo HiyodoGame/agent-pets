@@ -41,6 +41,8 @@ const DEFAULT_SETTINGS = {
   maxConcurrent: 2,
   decisionTimeoutMinutes: 10,
   decisionSound: true,
+  agentLimits: {},
+  agentModels: {},
 };
 
 export class RuntimeError extends Error {
@@ -117,8 +119,8 @@ export function createRuntimeService({
   fs.mkdirSync(artifactRoot, { recursive: true });
 
   const adapterMap = adapters instanceof Map ? adapters : new Map(Object.entries(adapters));
-  const active = new Map(); // taskId -> { runId, handle }
-  const launching = new Set();
+  const active = new Map(); // taskId -> { runId, handle, agent }
+  const launching = new Map(); // taskId -> agentId
   const taskOperations = new Set(); // taskId -> non-exclusive async Git operation
   const preparedRuns = new Map(); // runId -> { summary, artifacts } already collected
   let draining = false;
@@ -228,6 +230,13 @@ export function createRuntimeService({
   }
   function effectiveManagerConfig() { return resolveManagerConfig(storedManagerSettings(), env); }
   const managerClient = injectedManagerClient ?? createManagerClient({ getConfig: effectiveManagerConfig });
+  let managerAbort = null;
+
+  function cancelManagerMessage() {
+    if (!managerAbort) return { cancelled: false };
+    managerAbort.abort();
+    return { cancelled: true };
+  }
 
   function transcriptFile(runId) { return path.join(transcriptRoot, String(runId), 'events.jsonl'); }
 
@@ -300,6 +309,23 @@ export function createRuntimeService({
     const minutes = Number(next.decisionTimeoutMinutes);
     next.decisionTimeoutMinutes = Number.isFinite(minutes) ? Math.max(1, Math.min(720, Math.trunc(minutes))) : DEFAULT_SETTINGS.decisionTimeoutMinutes;
     next.decisionSound = next.decisionSound !== false;
+    const limits = {};
+    if (next.agentLimits && typeof next.agentLimits === 'object' && !Array.isArray(next.agentLimits)) {
+      for (const [agentId, value] of Object.entries(next.agentLimits)) {
+        const n = Number(value);
+        if (adapterMap.has(agentId) && Number.isFinite(n) && n >= 1 && n <= 8) limits[agentId] = Math.trunc(n);
+      }
+    }
+    next.agentLimits = limits;
+    const models = {};
+    if (next.agentModels && typeof next.agentModels === 'object' && !Array.isArray(next.agentModels)) {
+      for (const [agentId, value] of Object.entries(next.agentModels)) {
+        if (!adapterMap.has(agentId) || typeof value !== 'string') continue;
+        const model = value.trim().slice(0, 120);
+        if (model && /^[A-Za-z0-9._:/-]+$/.test(model)) models[agentId] = model;
+      }
+    }
+    next.agentModels = models;
     return next;
   }
 
@@ -315,13 +341,51 @@ export function createRuntimeService({
       db.setSetting('decisionTimeoutMinutes', Math.trunc(n));
     }
     if (patch.decisionSound != null) db.setSetting('decisionSound', Boolean(patch.decisionSound));
+    if (patch.agentLimits != null) {
+      if (typeof patch.agentLimits !== 'object' || Array.isArray(patch.agentLimits)) {
+        throw new RuntimeError('INVALID_INPUT', 'agentLimits must be an object');
+      }
+      const limits = {};
+      for (const [agentId, value] of Object.entries(patch.agentLimits)) {
+        if (!adapterMap.has(agentId)) throw new RuntimeError('INVALID_INPUT', 'unknown agent limit: ' + agentId);
+        if (value == null || value === '') continue;
+        const n = Number(value);
+        if (!Number.isFinite(n) || n < 1 || n > 8) throw new RuntimeError('INVALID_INPUT', 'agent limit must be between 1 and 8');
+        limits[agentId] = Math.trunc(n);
+      }
+      db.setSetting('agentLimits', limits);
+    }
+    if (patch.agentModels != null) {
+      if (typeof patch.agentModels !== 'object' || Array.isArray(patch.agentModels)) {
+        throw new RuntimeError('INVALID_INPUT', 'agentModels must be an object');
+      }
+      const models = {};
+      for (const [agentId, value] of Object.entries(patch.agentModels)) {
+        if (!adapterMap.has(agentId)) throw new RuntimeError('INVALID_INPUT', 'unknown agent model: ' + agentId);
+        const model = typeof value === 'string' ? value.trim() : '';
+        if (!model) continue;
+        if (model.length > 120 || !/^[A-Za-z0-9._:/-]+$/.test(model)) {
+          throw new RuntimeError('INVALID_INPUT', 'invalid model name for ' + agentId);
+        }
+        models[agentId] = model;
+      }
+      db.setSetting('agentModels', models);
+    }
     scheduleDrain();
     return getSettings();
   }
 
   function maxConcurrent() { return getSettings().maxConcurrent; }
 
-  function hasCapacity() { return active.size + launching.size < maxConcurrent(); }
+  function hasCapacity(agentId = null) {
+    if (active.size + launching.size >= maxConcurrent()) return false;
+    if (!agentId) return true;
+    const limit = getSettings().agentLimits[agentId] ?? maxConcurrent();
+    let used = 0;
+    for (const entry of active.values()) if (entry.agent === agentId) used += 1;
+    for (const value of launching.values()) if (value === agentId) used += 1;
+    return used < limit;
+  }
 
   /**
    * M5 W2: a crash can leave worktrees behind. A directory that is gone just loses its
@@ -497,6 +561,66 @@ export function createRuntimeService({
     return true;
   }
 
+  function usageFields(payload = {}) {
+    const fields = {};
+    const cost = Number(payload.totalCostUsd);
+    if (Number.isFinite(cost) && cost >= 0) fields.cost_usd = cost;
+    const usage = payload.usage && typeof payload.usage === 'object' ? payload.usage : {};
+    const pick = (...values) => {
+      for (const value of values) {
+        const n = Number(value);
+        if (Number.isFinite(n) && n >= 0) return Math.round(n);
+      }
+      return null;
+    };
+    const input = pick(usage.input_tokens, usage.inputTokens, usage.prompt_tokens);
+    const output = pick(usage.output_tokens, usage.outputTokens, usage.completion_tokens);
+    const cache = pick(usage.cache_read_input_tokens, usage.cached_input_tokens, usage.cacheReadInputTokens);
+    if (input != null) fields.tokens_in = input;
+    if (output != null) fields.tokens_out = output;
+    if (cache != null) fields.tokens_cache = cache;
+    return fields;
+  }
+
+  function usageSummary({ days = 7, now = Date.now() } = {}) {
+    const span = Math.max(1, Math.min(365, Math.trunc(Number(days) || 7)));
+    const since = now - span * 24 * 60 * 60_000;
+    const rows = db.listRunsSince(since);
+    const totals = { runs: 0, costUsd: 0, tokensIn: 0, tokensOut: 0, tokensCache: 0 };
+    const byAgent = new Map();
+    const byDay = new Map();
+    for (const row of rows) {
+      const cost = Number(row.cost_usd) || 0;
+      const tIn = Number(row.tokens_in) || 0;
+      const tOut = Number(row.tokens_out) || 0;
+      const tCache = Number(row.tokens_cache) || 0;
+      totals.runs += 1;
+      totals.costUsd += cost;
+      totals.tokensIn += tIn;
+      totals.tokensOut += tOut;
+      totals.tokensCache += tCache;
+      const agent = row.agent ?? 'unknown';
+      const a = byAgent.get(agent) ?? { agent, runs: 0, costUsd: 0, tokensIn: 0, tokensOut: 0, tokensCache: 0, costReported: false };
+      a.runs += 1; a.costUsd += cost; a.tokensIn += tIn; a.tokensOut += tOut; a.tokensCache += tCache;
+      if (row.cost_usd != null) a.costReported = true;
+      byAgent.set(agent, a);
+      const day = localDateString(new Date(Number(row.started_at)));
+      const d = byDay.get(day) ?? { date: day, runs: 0, costUsd: 0, tokensIn: 0, tokensOut: 0, tokensCache: 0 };
+      d.runs += 1; d.costUsd += cost; d.tokensIn += tIn; d.tokensOut += tOut; d.tokensCache += tCache;
+      byDay.set(day, d);
+    }
+    const round = (value) => Math.round(value * 1_000_000) / 1_000_000;
+    totals.costUsd = round(totals.costUsd);
+    return {
+      days: span,
+      since,
+      totals,
+      byAgent: [...byAgent.values()].map((row) => ({ ...row, costUsd: round(row.costUsd) })).sort((a, b) => b.costUsd - a.costUsd || b.tokensOut - a.tokensOut),
+      byDay: [...byDay.values()].map((row) => ({ ...row, costUsd: round(row.costUsd) })).sort((a, b) => a.date.localeCompare(b.date)),
+      costReported: rows.some((row) => row.cost_usd != null),
+    };
+  }
+
   function applySideEffects(type, payload, { taskId, runId }) {
     if (!runId) return;
     if (type === 'run.started') {
@@ -514,14 +638,14 @@ export function createRuntimeService({
       }
     }
     if (type === 'run.completed') {
-      db.updateRun(runId, { status: 'completed', ended_at: Date.now() });
+      db.updateRun(runId, { status: 'completed', ended_at: Date.now(), ...usageFields(payload) });
       lifecycle('info', 'run.completed', { taskId, runId });
       const prepared = prepareRunCompletion(taskId, runId, payload);
       if (prepared) maybeRequestDecision(taskId, runId, payload);
       return;
     }
     if (type === 'run.failed') {
-      db.updateRun(runId, { status: 'failed', ended_at: Date.now(), error: String(payload.subtype ?? payload.error ?? 'failed').slice(0, 500) });
+      db.updateRun(runId, { status: 'failed', ended_at: Date.now(), error: String(payload.subtype ?? payload.error ?? 'failed').slice(0, 500), ...usageFields(payload) });
       lifecycle('warn', 'run.failed', { taskId, runId, reason: String(payload.subtype ?? payload.error ?? 'failed').slice(0, 120) });
       applyTaskStatus(taskId, 'failed');
       return;
@@ -662,7 +786,9 @@ export function createRuntimeService({
       const queued = db.listTasks().filter((t) => t.status === 'queued')
         .sort((a, b) => (Number(b.priority) - Number(a.priority)) || (a.created_at - b.created_at));
       for (const task of queued) {
-        if (!hasCapacity()) break;
+        if (active.size + launching.size >= maxConcurrent()) break;
+        // A full per-agent slot skips only that agent; another queued agent may still start.
+        if (!hasCapacity(task.agent)) continue;
         // Stay queued until every dependency reaches completed/merged. Demoting to
         // ready here used to strand dependent tasks forever after their parent finished.
         if (unmetDependencies(task).length) continue;
@@ -914,6 +1040,7 @@ export function createRuntimeService({
       role: message.role,
       content: message.content,
       proposal_id: message.proposal_id ?? null,
+      project_id: message.project_id ?? null,
       meta: parseJsonValue(message.meta_json, {}),
       created_at: message.created_at,
     };
@@ -1009,8 +1136,8 @@ export function createRuntimeService({
     } catch (error) { throw asRuntimeError(error); }
   }
 
-  function listManagerMessages({ limit = 100 } = {}) {
-    return db.listManagerMessages({ limit }).map(publicManagerMessage);
+  function listManagerMessages({ limit = 100, projectId = null } = {}) {
+    return db.listManagerMessages({ limit, projectId }).map(publicManagerMessage);
   }
 
   function listProposals(status = 'pending') {
@@ -1091,7 +1218,7 @@ export function createRuntimeService({
     };
   }
 
-  async function sendManagerMessage({ content, projectId = null } = {}) {
+  async function sendManagerMessage({ content, projectId = null, onDelta = null } = {}) {
     expireDecisions();
     const text = requireText(content, 'content', 8000);
     if (projectId) requireProject(projectId);
@@ -1099,12 +1226,12 @@ export function createRuntimeService({
     if (!config.ready) {
       throw new RuntimeError('MANAGER_NOT_CONFIGURED', '请先在设置里配置经理模型（服务地址与模型名）', 409);
     }
-    db.insertManagerMessage({ role: 'user', content: text });
+    db.insertManagerMessage({ role: 'user', content: text, projectId });
     const projects = db.listProjects();
     const tasks = listTasks(projectId);
     const proposals = listProposals('pending');
     const decisions = listDecisions();
-    const history = db.listManagerMessages({ limit: 20 }).map((message) => ({
+    const history = db.listManagerMessages({ limit: 20, projectId }).map((message) => ({
       role: message.role === 'assistant' ? 'assistant' : message.role === 'system' ? 'system' : 'user',
       content: String(message.content ?? '').slice(0, 6000),
     }));
@@ -1114,9 +1241,24 @@ export function createRuntimeService({
       ...history,
     ];
     let result;
+    const controller = new AbortController();
+    managerAbort = controller;
     try {
-      result = await managerClient.chat({ messages, tools: [PROPOSE_TASKS_TOOL], toolChoice: 'auto', maxTokens: 2200 });
-    } catch (error) { throw asRuntimeError(error); }
+      result = await managerClient.chat({
+        messages,
+        tools: [PROPOSE_TASKS_TOOL],
+        toolChoice: 'auto',
+        maxTokens: 2200,
+        signal: controller.signal,
+        stream: Boolean(onDelta),
+        onDelta,
+      });
+    } catch (error) {
+      if (controller.signal.aborted) throw new RuntimeError('MANAGER_CANCELLED', '经理请求已取消', 499);
+      throw asRuntimeError(error);
+    } finally {
+      if (managerAbort === controller) managerAbort = null;
+    }
     const proposalDraft = proposalFromModel(result, { projectId });
     let proposal = null;
     if (proposalDraft) {
@@ -1135,6 +1277,7 @@ export function createRuntimeService({
       role: 'assistant',
       content: reply,
       proposalId: proposal?.id ?? null,
+      projectId,
       meta: { model: result.model, usage: result.usage },
     });
     return { message: publicManagerMessage(message), proposal };
@@ -1157,7 +1300,7 @@ export function createRuntimeService({
     if (!proposal) throw new RuntimeError('PROPOSAL_NOT_FOUND', 'proposal not found', 404);
     if (proposal.status !== 'pending') throw new RuntimeError('PROPOSAL_NOT_PENDING', 'proposal is no longer pending', 409);
     const updated = db.updateProposal(proposalId, { status: 'rejected' });
-    db.insertManagerMessage({ role: 'system', content: '已放弃提案「' + proposal.title + '」' + (reason ? '：' + reason : ''), proposalId });
+    db.insertManagerMessage({ role: 'system', content: '已放弃提案「' + proposal.title + '」' + (reason ? '：' + reason : ''), proposalId, projectId: proposal.project_id ?? null });
     return publicProposal(updated);
   }
 
@@ -1212,7 +1355,7 @@ export function createRuntimeService({
       task_ids_json: JSON.stringify(taskIds),
       confirmed_at: now,
     });
-    db.insertManagerMessage({ role: 'system', content: '已确认提案「' + proposal.title + '」，创建 ' + taskIds.length + ' 个任务。', proposalId });
+    db.insertManagerMessage({ role: 'system', content: '已确认提案「' + proposal.title + '」，创建 ' + taskIds.length + ' 个任务。', proposalId, projectId: proposal.project_id ?? null });
     const dispatched = [];
     if (start) {
       for (const createdTask of created) {
@@ -1370,12 +1513,13 @@ export function createRuntimeService({
     assertUnisolatedApproved(task, project, adapter, allowUnisolated);
     const text = requireText(prompt ?? (resume ? '继续上次未完成的工作。' : task.prompt), 'prompt');
 
-    launching.add(taskId);
+    launching.set(taskId, adapter.id);
     let workspace;
     try {
       workspace = await prepareWorkspace(task, project);
       const mode = adapter.normalizePermissionMode ? adapter.normalizePermissionMode(permissionMode ?? task.permission_mode) : 'acceptEdits';
-      const args = adapter.buildArgs({ prompt: text, sessionId: resume ? task.session_id : null, permissionMode: mode });
+      const model = getSettings().agentModels[adapter.id] ?? null;
+      const args = adapter.buildArgs({ prompt: text, sessionId: resume ? task.session_id : null, permissionMode: mode, model });
 
       const run = db.createRun({ taskId, status: 'starting', sessionId: resume ? task.session_id : null });
       fs.mkdirSync(path.dirname(transcriptFile(run.id)), { recursive: true });
@@ -1398,7 +1542,7 @@ export function createRuntimeService({
       }, { taskId, runId: run.id });
 
       const command = (adapter.id === 'claude-code' && env.PETDECK_CLAUDE_BIN) || adapter.command || adapter.id;
-      active.set(taskId, { runId: run.id, handle: null });
+      active.set(taskId, { runId: run.id, handle: null, agent: adapter.id });
       const handle = sv.start({
         runId: run.id,
         taskId,
@@ -1415,7 +1559,7 @@ export function createRuntimeService({
         throw new RuntimeError('SPAWN_FAILED', 'agent process failed to start' + (failed?.error ? ': ' + failed.error : ''), 500);
       }
       db.updateRun(run.id, { pid: handle.pid ?? null, status: 'starting' });
-      active.set(taskId, { runId: run.id, handle });
+      active.set(taskId, { runId: run.id, handle, agent: adapter.id });
       lifecycle('info', 'run.launch', { taskId, runId: run.id, agent: adapter.id, resume, pid: handle.pid ?? null, active: active.size });
       return { runId: run.id, pid: handle.pid ?? null, taskId, status: 'starting' };
     } finally {
@@ -1434,10 +1578,10 @@ export function createRuntimeService({
     const adapter = requireAgent(task.agent);
     assertUnisolatedApproved(task, project, adapter, opts.allowUnisolated === true);
     if (task.status === 'queued') {
-      if (hasCapacity()) scheduleDrain();
+      if (hasCapacity(task.agent)) scheduleDrain();
       return { queued: true, taskId, runId: null, status: 'queued' };
     }
-    if (!hasCapacity()) return queueTask(task, { resume: false, prompt: opts.prompt ?? null });
+    if (!hasCapacity(task.agent)) return queueTask(task, { resume: false, prompt: opts.prompt ?? null });
     return launch(taskId, { ...opts, resume: false });
   }
 
@@ -1452,7 +1596,7 @@ export function createRuntimeService({
     const adapter = requireAgent(task.agent);
     assertUnisolatedApproved(task, project, adapter, opts.allowUnisolated === true);
     if (task.status === 'queued') return { queued: true, taskId, runId: null, status: 'queued' };
-    if (!hasCapacity()) return queueTask(task, { resume: true, prompt: opts.prompt ?? null });
+    if (!hasCapacity(task.agent)) return queueTask(task, { resume: true, prompt: opts.prompt ?? null });
     return launch(taskId, { ...opts, resume: true });
   }
 
@@ -1490,8 +1634,44 @@ export function createRuntimeService({
     return getTaskDetail(taskId);
   }
 
-  async function stopTask(taskId) {
+  /** Steering a run: the headless CLIs cannot accept stdin mid-turn, so an explicit
+   *  follow-up stops the current process and resumes the same session with the new
+   *  instruction. The UI says this before sending. */
+  async function followUpTask(taskId, { message, allowUnisolated = false } = {}) {
+    const text = requireText(message, 'message', 4000);
     const task = requireTask(taskId);
+    if (!task.session_id) throw new RuntimeError('NO_SESSION', 'task has no session to resume', 409);
+    if (['review', 'pending_merge', 'merged', 'completed'].includes(task.status)) {
+      throw new RuntimeError('TASK_AWAITING_REVIEW', 'task already finished a run; review it, reject it, or create a new task', 409);
+    }
+    const project = requireProject(task.project_id);
+    const adapter = requireAgent(task.agent);
+    assertUnisolatedApproved(task, project, adapter, allowUnisolated);
+
+    const current = active.get(taskId);
+    if (current) {
+      if (!current.handle) throw new RuntimeError('TASK_STARTING', 'task is still starting', 409);
+      await current.handle.stop();
+      const deadline = Date.now() + 5000;
+      while (active.has(taskId) && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      if (active.has(taskId)) throw new RuntimeError('STOP_TIMEOUT', 'the agent process did not stop in time', 409);
+    }
+    for (const decision of db.listOpenDecisions().filter((row) => row.task_id === taskId)) {
+      db.updateDecision(decision.id, { status: 'cancelled' });
+    }
+    recordEvent('task.followup', { message: text.slice(0, 500) }, { taskId, runId: current?.runId ?? null });
+
+    const prompt = '用户在运行中补充说明：\n' + text + '\n请基于这个补充继续完成任务。';
+    if (!hasCapacity(task.agent) || unmetDependencies(task).length) {
+      queueTask(task, { resume: true, prompt, reason: 'followup' });
+      return { task: getTaskView(taskId), queued: true, runId: null, status: 'queued' };
+    }
+    return launch(taskId, { resume: true, prompt, allowUnisolated });
+  }
+
+  async function stopTask(taskId) {    const task = requireTask(taskId);
     const current = active.get(taskId);
     if (current && !current.handle) throw new RuntimeError('TASK_STARTING', 'task is still starting', 409);
     if (!current) {
@@ -1615,7 +1795,7 @@ export function createRuntimeService({
     }, { taskId, runId: null });
     lifecycle('info', 'task.rejected', { taskId, agent: nextAgent, resume, rejects: Number(task.reject_count ?? 0) + 1 });
     const refreshed = requireTask(taskId);
-    if (!hasCapacity()) {
+    if (!hasCapacity(nextAgent)) {
       queueTask(refreshed, { resume, prompt, reason: 'rejected' });
     } else {
       await launch(taskId, { resume, prompt });
@@ -1851,7 +2031,7 @@ export function createRuntimeService({
     let result;
     if (active.has(task.id) || launching.has(task.id)) {
       result = queueTask(task, { resume: true, prompt });
-    } else if (!hasCapacity()) {
+    } else if (!hasCapacity(task.agent)) {
       result = queueTask(task, { resume: true, prompt });
     } else {
       result = await launch(task.id, { resume: true, prompt });
@@ -1910,7 +2090,7 @@ export function createRuntimeService({
     return { path: file, name: path.basename(file), bytes: stat.size };
   }
 
-  function activeTaskIds() { return [...new Set([...active.keys(), ...launching])]; }
+  function activeTaskIds() { return [...new Set([...active.keys(), ...launching.keys()])]; }
 
   async function shutdown() {
     closed = true;
@@ -1938,6 +2118,7 @@ export function createRuntimeService({
     resumeTask,
     pauseTask,
     resumePausedTask,
+    followUpTask,
     stopTask,
     acceptTask,
     rejectTask,
@@ -1957,6 +2138,7 @@ export function createRuntimeService({
     testManager,
     listManagerMessages,
     sendManagerMessage,
+    cancelManagerMessage,
     listProposals,
     updateProposal,
     rejectProposal,
@@ -1964,6 +2146,7 @@ export function createRuntimeService({
     generateDailyReport,
     listReports,
     getReport,
+    usageSummary,
     statusSnapshot,
     activeTaskIds,
     sweepLeftoverWorktrees,

@@ -1,10 +1,11 @@
 import { memo, useEffect, useMemo, useRef, useState } from 'react'
 import { Link, useNavigate, useParams } from 'react-router-dom'
-import { ArrowLeft, ChevronDown, Loader2, Pause, Play, RotateCcw, Square, TerminalSquare, Trash2, Wrench } from 'lucide-react'
+import { ArrowLeft, ChevronDown, Loader2, Pause, Play, RotateCcw, Send, Square, TerminalSquare, Trash2, Wrench } from 'lucide-react'
 import {
   cleanupTask,
   continueTask,
   deleteTask,
+  followUpTask,
   listAgents,
   listEvents,
   pauseTask,
@@ -55,6 +56,9 @@ export function TaskPage() {
   const [busy, setBusy] = useState<TaskAction | null>(null)
   const [cleanupBusy, setCleanupBusy] = useState(false)
   const [deleteBusy, setDeleteBusy] = useState(false)
+  const [followup, setFollowup] = useState('')
+  const [followupBusy, setFollowupBusy] = useState(false)
+  const [followupError, setFollowupError] = useState<string | null>(null)
   const [agents, setAgents] = useState<AgentInfo[]>([])
   const [mergeAuthorization, setMergeAuthorization] = useState<{ taskId: string; token: string | null; expiresAt: number | null } | null>(null)
   const [follow, setFollow] = useState(true)
@@ -266,6 +270,26 @@ export function TaskPage() {
         return // cancelled: keep the worktree, branch and commits, report nothing
       }
       setActionError(t('console.cleanup.failed', { message: runtimeErrorText(cause) }))
+    }
+  }
+
+  async function submitFollowUp() {
+    const message = followup.trim()
+    if (!detail || !message || followupBusy) return
+    if (detail.task.active && !window.confirm(t('console.task.followupStopConfirm'))) return
+    setFollowupBusy(true)
+    setFollowupError(null)
+    try {
+      await withUnisolatedConsent(
+        (allow) => followUpTask(detail.task.id, message, { allowUnisolated: allow }),
+        t('console.task.unisolatedConfirm'),
+      )
+      setFollowup('')
+      refresh()
+    } catch (cause) {
+      setFollowupError(runtimeErrorText(cause))
+    } finally {
+      setFollowupBusy(false)
     }
   }
 
@@ -493,6 +517,28 @@ export function TaskPage() {
               ? <div className="stream-empty"><TerminalSquare aria-hidden="true" /><p>{t('console.task.waiting')}</p></div>
               : events.map((event) => <EventItem key={event.id} event={event} />)}
           </div>
+          {task.session_id && !['review', 'pending_merge', 'merged', 'completed'].includes(task.status) ? (
+            <form className="task-composer" onSubmit={(event) => { event.preventDefault(); void submitFollowUp() }}>
+              <label className="field">
+                <span>{t('console.task.followupTitle')}</span>
+                <textarea
+                  rows={2}
+                  value={followup}
+                  maxLength={4000}
+                  placeholder={t('console.task.followupPlaceholder')}
+                  onChange={(event) => setFollowup(event.target.value)}
+                />
+              </label>
+              <div className="task-composer-foot">
+                <span className="field-hint">{task.active ? t('console.task.followupStopHint') : t('console.task.followupHint')}</span>
+                <button type="submit" className="button primary" disabled={followupBusy || !followup.trim()}>
+                  {followupBusy ? <Loader2 className="spin" aria-hidden="true" /> : <Send aria-hidden="true" />}
+                  {followupBusy ? t('console.task.followupSending') : t('console.task.followupSend')}
+                </button>
+              </div>
+              {followupError ? <p className="form-error" role="alert">{followupError}</p> : null}
+            </form>
+          ) : null}
         </div>
 
         <aside className="task-meta-pane">

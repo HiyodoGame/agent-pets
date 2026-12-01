@@ -442,6 +442,15 @@ export function createApp({
       } catch (e) { return runtimeFailure(res, req, e, logger); }
     }
 
+    if (url.pathname === '/api/runtime/usage') {
+      if (readGuard()) return;
+      if (!runtime) return runtimeUnavailable(res, req);
+      try {
+        const days = Number(url.searchParams.get('days') || 7);
+        return json(res, req, 200, { ok: true, usage: runtime.usageSummary({ days: Number.isFinite(days) ? days : 7 }) });
+      } catch (e) { return runtimeFailure(res, req, e, logger); }
+    }
+
     if (url.pathname === '/api/runtime/backup' && req.method === 'GET') {
       if (readGuard(true)) return;
       if (!runtime) return runtimeUnavailable(res, req);
@@ -507,12 +516,58 @@ export function createApp({
       catch (e) { return runtimeFailure(res, req, e, logger); }
     }
 
+    if (url.pathname === '/api/runtime/manager/cancel' && req.method === 'POST') {
+      const payload = await readJsonWrite(req, res);
+      if (payload === JSON_WRITE_ERROR) return;
+      if (!runtime) return runtimeUnavailable(res, req);
+      try { return json(res, req, 200, { ok: true, ...runtime.cancelManagerMessage() }); }
+      catch (e) { return runtimeFailure(res, req, e, logger); }
+    }
+
+    if (url.pathname === '/api/runtime/manager/messages/stream' && req.method === 'POST') {
+      const payload = await readJsonWrite(req, res);
+      if (payload === JSON_WRITE_ERROR) return;
+      if (!runtime) return runtimeUnavailable(res, req);
+      cors(res, req);
+      res.writeHead(200, {
+        'Content-Type': 'text/event-stream',
+        'Cache-Control': 'no-cache',
+        Connection: 'keep-alive',
+        'X-Accel-Buffering': 'no',
+      });
+      const send = (event, data) => writeSseFrame(res, 'event: ' + event + '\ndata: ' + JSON.stringify(data) + '\n\n');
+      const close = trackEventStream(req, res, () => { runtime.cancelManagerMessage(); });
+      try {
+        const result = await runtime.sendManagerMessage({
+          content: payload.content ?? '',
+          projectId: payload.projectId ?? null,
+          onDelta: (text) => { if (typeof text === 'string' && text) send('delta', { text }); },
+        });
+        send('done', result);
+      } catch (e) {
+        const error = e instanceof RuntimeError
+          ? { code: e.code, message: e.message, status: e.status }
+          : { code: 'MANAGER_ERROR', message: 'manager request failed' };
+        send('error', error);
+      } finally {
+        close();
+        res.end();
+      }
+      return;
+    }
+
     if (url.pathname === '/api/runtime/manager/messages') {
       if (readGuard()) return;
       if (!runtime) return runtimeUnavailable(res, req);
       if (req.method === 'GET') {
         const limit = Number(url.searchParams.get('limit'));
-        return json(res, req, 200, { ok: true, messages: runtime.listManagerMessages({ limit: Number.isFinite(limit) && limit > 0 ? Math.min(500, limit) : 100 }) });
+        return json(res, req, 200, {
+          ok: true,
+          messages: runtime.listManagerMessages({
+            limit: Number.isFinite(limit) && limit > 0 ? Math.min(500, limit) : 100,
+            projectId: url.searchParams.get('projectId') || null,
+          }),
+        });
       }
       if (req.method === 'POST') {
         const payload = await readJsonWrite(req, res);
@@ -711,7 +766,7 @@ export function createApp({
       return json(res, req, 405, { ok: false, error: 'method not allowed' });
     }
 
-    const taskRoute = url.pathname.match(/^\/api\/runtime\/tasks\/([^/]+)(?:\/(start|stop|resume|pause|continue|accept|reject|merge|authorize-merge|abandon-merge|cleanup|events|stream|artifacts|merge-preview))?$/);
+    const taskRoute = url.pathname.match(/^\/api\/runtime\/tasks\/([^/]+)(?:\/(start|stop|resume|pause|continue|followup|accept|reject|merge|authorize-merge|abandon-merge|cleanup|events|stream|artifacts|merge-preview))?$/);
     if (taskRoute) {
       if (!runtime) return runtimeUnavailable(res, req);
       let taskId;
@@ -818,12 +873,13 @@ export function createApp({
           return json(res, req, 200, { ok: true, ...(await runtime.cleanupTask(taskId, { discard: payload.discard === true })) });
         } catch (e) { return runtimeFailure(res, req, e, logger); }
       }
-      if (req.method === 'POST' && ['start', 'stop', 'resume', 'pause', 'continue'].includes(action)) {
+      if (req.method === 'POST' && ['start', 'stop', 'resume', 'pause', 'continue', 'followup'].includes(action)) {
         const payload = await readJsonWrite(req, res);
         if (payload === JSON_WRITE_ERROR) return;
         try {
           if (action === 'start') return json(res, req, 202, { ok: true, run: await runtime.startTask(taskId, { permissionMode: payload.permissionMode ?? null, allowUnisolated: payload.allowUnisolated === true }) });
           if (action === 'resume') return json(res, req, 202, { ok: true, run: await runtime.resumeTask(taskId, { prompt: payload.prompt ?? null, permissionMode: payload.permissionMode ?? null, allowUnisolated: payload.allowUnisolated === true }) });
+          if (action === 'followup') return json(res, req, 202, { ok: true, ...(await runtime.followUpTask(taskId, { message: payload.message, allowUnisolated: payload.allowUnisolated === true })) });
           if (action === 'pause') return json(res, req, 200, { ok: true, ...(await runtime.pauseTask(taskId)) });
           if (action === 'continue') return json(res, req, 200, { ok: true, ...(await runtime.resumePausedTask(taskId)) });
           return json(res, req, 200, { ok: true, ...(await runtime.stopTask(taskId)) });

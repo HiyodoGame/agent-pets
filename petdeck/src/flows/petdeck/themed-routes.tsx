@@ -9,6 +9,7 @@ import { t } from '../../i18n/index.ts'
 const TodayPage = lazy(() => import('../console/today-page.tsx').then((m) => ({ default: m.TodayPage })))
 const TaskPage = lazy(() => import('../console/task-page.tsx').then((m) => ({ default: m.TaskPage })))
 const ProjectsPage = lazy(() => import('../console/pages.tsx').then((m) => ({ default: m.ProjectsPage })))
+const ProjectPage = lazy(() => import('../console/project-page.tsx').then((m) => ({ default: m.ProjectPage })))
 const TasksPage = lazy(() => import('../console/pages.tsx').then((m) => ({ default: m.TasksPage })))
 const AgentsPage = lazy(() => import('../console/pages.tsx').then((m) => ({ default: m.AgentsPage })))
 const ReportsPage = lazy(() => import('../console/pages.tsx').then((m) => ({ default: m.ReportsPage })))
@@ -22,6 +23,7 @@ function ShellRoutes() {
       <Route path="/tasks" element={<TasksPage />} />
       <Route path="/tasks/:taskId" element={<TaskPage />} />
       <Route path="/projects" element={<ProjectsPage />} />
+      <Route path="/projects/:projectId" element={<ProjectPage />} />
       <Route path="/agents" element={<AgentsPage />} />
       <Route path="/reports" element={<ReportsPage />} />
       <Route path="/settings" element={<SettingsPage />} />

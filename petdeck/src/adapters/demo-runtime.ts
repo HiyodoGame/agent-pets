@@ -172,17 +172,20 @@ const reports: DailyReport[] = [
 ]
 
 const agents: AgentInfo[] = [
-  { id: 'claude-code', name: 'Claude Code', form: 'cli', command: 'claude', capabilities: { host: true, stream: true, resume: true, suspend: true, decisions: true, permissionModes: ['default', 'acceptEdits', 'plan', 'bypassPermissions'], permissionModeSemantics: { default: 'ask', acceptEdits: 'autoEdits', plan: 'plan', bypassPermissions: 'bypass' } } },
+  { id: 'claude-code', name: 'Claude Code', form: 'cli', command: 'claude', capabilities: { host: true, stream: true, resume: true, suspend: true, decisions: true, modelConfig: true, permissionModes: ['default', 'acceptEdits', 'plan', 'bypassPermissions'], permissionModeSemantics: { default: 'ask', acceptEdits: 'autoEdits', plan: 'plan', bypassPermissions: 'bypass' } } },
   { id: 'kimi-code', name: 'Kimi Code', form: 'cli', command: 'kimi', capabilities: { host: true, stream: true, resume: true, suspend: true, decisions: true, permissionModes: ['default'], permissionModeSemantics: { default: 'autoAll' } } },
   { id: 'opencode', name: 'opencode', form: 'cli', command: 'opencode', capabilities: { host: true, stream: true, resume: true, suspend: true, decisions: true, permissionModes: ['default'], permissionModeSemantics: { default: 'autoAll' } } },
 ]
 
-const settings: RuntimeSettings = { maxConcurrent: 2, decisionTimeoutMinutes: 10, decisionSound: true }
+const settings: RuntimeSettings = { maxConcurrent: 2, decisionTimeoutMinutes: 10, decisionSound: true, agentLimits: { 'claude-code': 1 }, agentModels: { 'claude-code': 'sonnet-4' } }
 
 const managerSettings: ManagerSettings = {
   provider: 'openai', baseUrl: 'https://api.openai.com/v1', model: 'demo-model', temperature: 0.3, timeoutMs: 60_000,
   apiKeySet: true, apiKeySource: 'settings', ready: true,
-  providers: [{ id: 'openai', label: 'OpenAI 兼容', baseUrl: 'https://api.openai.com/v1', requiresKey: true }],
+  providers: [
+    { id: 'openai', label: 'OpenAI 兼容', baseUrl: 'https://api.openai.com/v1', requiresKey: true, kind: 'http' },
+    { id: 'claude-cli', label: 'Claude Code CLI（订阅）', baseUrl: '', requiresKey: false, kind: 'cli' },
+  ],
 }
 
 const observed: ObservedSession[] = [
@@ -193,6 +196,22 @@ const observed: ObservedSession[] = [
 const storage: StorageUsage = {
   dataDir: 'C:\\Users\\demo\\AppData\\Roaming\\PetDeck', logsBytes: 320_000, runsBytes: 1_800_000, artifactsBytes: 9_200_000,
   dbBytes: 640_000, totalBytes: 11_960_000, runCount: 6, oldestRunMs: now() - 86400000 * 12, runKeepDays: 30,
+}
+
+const usage = {
+  days: 7,
+  since: now() - 7 * 86400000,
+  totals: { runs: 9, costUsd: 1.84, tokensIn: 182_000, tokensOut: 42_000, tokensCache: 96_000 },
+  byAgent: [
+    { agent: 'claude-code', runs: 6, costUsd: 1.52, tokensIn: 140_000, tokensOut: 31_000, tokensCache: 80_000, costReported: true },
+    { agent: 'opencode', runs: 2, costUsd: 0.32, tokensIn: 32_000, tokensOut: 8_000, tokensCache: 16_000, costReported: true },
+    { agent: 'kimi-code', runs: 1, costUsd: 0, tokensIn: 10_000, tokensOut: 3_000, tokensCache: 0, costReported: false },
+  ],
+  byDay: [
+    { date: new Date(now() - 86400000).toISOString().slice(0, 10), runs: 4, costUsd: 0.72, tokensIn: 80_000, tokensOut: 18_000, tokensCache: 40_000 },
+    { date: new Date(now()).toISOString().slice(0, 10), runs: 5, costUsd: 1.12, tokensIn: 102_000, tokensOut: 24_000, tokensCache: 56_000 },
+  ],
+  costReported: true,
 }
 
 function taskDetail(taskId: string): TaskDetail {
@@ -280,6 +299,11 @@ export function demoRequest<T>(path: string, init: RequestInit = {}): T {
     if (!action && method === 'GET') return { ok: true, ...taskDetail(taskId) } as T
     if (action === 'start') { setTaskStatus(taskId, 'running'); return { ok: true, run: { taskId, runId: id('demo-run'), status: 'running' } } as T }
     if (action === 'resume') { setTaskStatus(taskId, 'running'); return { ok: true, run: { taskId, runId: id('demo-run'), status: 'running' } } as T }
+    if (action === 'followup') {
+      setTaskStatus(taskId, 'running')
+      if (events[taskId]) events[taskId].push(event(taskId, 'demo-run', 'message.user', { text: String(body.message ?? '') }, 0))
+      return { ok: true, task: taskDetail(taskId).task, status: 'running' } as T
+    }
     if (action === 'pause') return { ok: true, ...setTaskStatus(taskId, 'paused') } as T
     if (action === 'continue') return { ok: true, ...setTaskStatus(taskId, 'running') } as T
     if (action === 'stop') return { ok: true, ...setTaskStatus(taskId, 'stopped') } as T
@@ -312,25 +336,32 @@ export function demoRequest<T>(path: string, init: RequestInit = {}): T {
   }
   if (url.pathname === '/api/runtime/manager/test') return { ok: true, model: managerSettings.model, reply: 'OK（演示）' } as T
   if (url.pathname === '/api/runtime/manager/messages') {
+    const projectId = url.searchParams.get('projectId')
     if (method === 'POST') {
       const content = String(body.content ?? '')
-      managerMessages.push({ id: id('demo-m'), role: 'user', content, proposal_id: null, meta: {}, created_at: now() })
+      const project = String(body.projectId || 'demo-p1')
+      managerMessages.push({ id: id('demo-m'), role: 'user', content, proposal_id: null, project_id: project, meta: {}, created_at: now() })
       const proposal: Proposal = {
-        id: id('demo-prop'), project_id: String(body.projectId || 'demo-p1'), project_name: 'aurora-site',
+        id: id('demo-prop'), project_id: project, project_name: 'aurora-site',
         title: '演示提案', summary: '这是演示模式生成的提案，确认后会在本地内存中创建任务。', status: 'pending',
         items: [{ ref: 't1', title: content.slice(0, 40) || '演示任务', prompt: content || '演示任务说明', acceptance: '演示验收标准', agent: 'claude-code', dependsOn: [], priority: 0 }],
         task_ids: [], created_at: now(), updated_at: now(), confirmed_at: null,
       }
       proposals.unshift(proposal)
-      const reply: ManagerMessage = { id: id('demo-m'), role: 'assistant', content: '演示模式：我生成了一份提案，确认后即可看到任务。', proposal_id: proposal.id, meta: {}, created_at: now() }
+      const reply: ManagerMessage = { id: id('demo-m'), role: 'assistant', content: '演示模式：我生成了一份提案，确认后即可看到任务。', proposal_id: proposal.id, project_id: project, meta: {}, created_at: now() }
       managerMessages.push(reply)
       return { ok: true, message: reply, proposal } as T
     }
-    return { ok: true, messages: managerMessages } as T
+    return { ok: true, messages: managerMessages.filter((message) => !projectId || !message.project_id || message.project_id === projectId) } as T
   }
   if (url.pathname === '/api/runtime/proposals') {
     const status = url.searchParams.get('status') || 'pending'
-    return { ok: true, proposals: status === 'all' ? proposals : proposals.filter((proposal) => proposal.status === status) } as T
+    const projectId = url.searchParams.get('projectId')
+    return {
+      ok: true,
+      proposals: (status === 'all' ? proposals : proposals.filter((proposal) => proposal.status === status))
+        .filter((proposal) => !projectId || !proposal.project_id || proposal.project_id === projectId),
+    } as T
   }
   if (parts[2] === 'proposals' && parts[3] && parts[4] === 'confirm') {
     const proposal = proposals.find((item) => item.id === parts[3])
@@ -378,6 +409,7 @@ export function demoRequest<T>(path: string, init: RequestInit = {}): T {
     return status as T
   }
   if (url.pathname === '/api/storage') return { ok: true, storage } as T
+  if (url.pathname === '/api/runtime/usage') return { ok: true, usage } as T
   if (url.pathname === '/api/storage/cleanup') return { ok: true, days: 30, removed: 0, bytes: 0, kept: 6 } as T
   if (url.pathname === '/api/observe/sessions') {
     const snapshot: ObserveSnapshot = { generatedAt: now(), limit: 20, sessions: observed, total: observed.length, agents: [] }

@@ -61,6 +61,7 @@ export function ManagerSettingsSection() {
   }, [loadTick])
 
   const current = manager
+  const cliProvider = current?.providers.find((provider) => provider.id === draft?.provider)?.kind === 'cli'
   const dirty = Boolean(draft && current && (
     draft.provider !== current.provider ||
     draft.baseUrl !== current.baseUrl ||
@@ -133,6 +134,7 @@ export function ManagerSettingsSection() {
         ) : null}
       </header>
       <p className="settings-note">{t('console.settings.managerHint')}</p>
+      {cliProvider ? <p className="console-banner" role="note">{t('console.settings.managerCliHint')}</p> : null}
       {loading && !loadError ? (
         <div className="page-loading"><Loader2 className="spin" aria-hidden="true" />{t('common.loading')}</div>
       ) : !draft || !current ? (
@@ -150,16 +152,18 @@ export function ManagerSettingsSection() {
               ))}
             </select>
           </label>
-          <label className="field">
-            <span>{t('console.settings.managerBaseUrl')}</span>
-            <input
-              type="url"
-              value={draft.baseUrl}
-              spellCheck={false}
-              placeholder="https://api.openai.com/v1"
-              onChange={(event) => { setDraft({ ...draft, baseUrl: event.target.value }); setSaved(false) }}
-            />
-          </label>
+          {!cliProvider ? (
+            <label className="field">
+              <span>{t('console.settings.managerBaseUrl')}</span>
+              <input
+                type="url"
+                value={draft.baseUrl}
+                spellCheck={false}
+                placeholder="https://api.openai.com/v1"
+                onChange={(event) => { setDraft({ ...draft, baseUrl: event.target.value }); setSaved(false) }}
+              />
+            </label>
+          ) : null}
           <label className="field">
             <span>{t('console.settings.managerModel')}</span>
             <input
@@ -196,34 +200,38 @@ export function ManagerSettingsSection() {
               <span className="field-hint">{t('console.settings.managerTimeoutHint')}</span>
             </label>
           </div>
-          <label className="field">
-            <span><KeyRound aria-hidden="true" />{t('console.settings.managerApiKey')}</span>
-            <input
-              type="password"
-              value={apiKey}
-              autoComplete="off"
-              spellCheck={false}
-              placeholder={
-                current.apiKeySource === 'settings'
-                  ? t('console.settings.managerApiKeySet')
-                  : current.apiKeySource === 'environment'
-                    ? t('console.settings.managerKeyEnv')
-                    : t('console.settings.managerKeyNone')
-              }
-              onChange={(event) => { setApiKey(event.target.value); setSaved(false) }}
-            />
-            <span className="field-hint">{t('console.settings.managerApiKeyHint')}</span>
-          </label>
-          {current.apiKeySet || apiKey ? (
-            <label className="toggle-row">
-              <input
-                className="pd-switch"
-                type="checkbox"
-                checked={clearApiKey}
-                onChange={(event) => { setClearApiKey(event.target.checked); setSaved(false) }}
-              />
-              <span>{t('console.settings.managerClearKey')}</span>
-            </label>
+          {!cliProvider ? (
+            <>
+              <label className="field">
+                <span><KeyRound aria-hidden="true" />{t('console.settings.managerApiKey')}</span>
+                <input
+                  type="password"
+                  value={apiKey}
+                  autoComplete="off"
+                  spellCheck={false}
+                  placeholder={
+                    current.apiKeySource === 'settings'
+                      ? t('console.settings.managerApiKeySet')
+                      : current.apiKeySource === 'environment'
+                        ? t('console.settings.managerKeyEnv')
+                        : t('console.settings.managerKeyNone')
+                  }
+                  onChange={(event) => { setApiKey(event.target.value); setSaved(false) }}
+                />
+                <span className="field-hint">{t('console.settings.managerApiKeyHint')}</span>
+              </label>
+              {current.apiKeySet || apiKey ? (
+                <label className="toggle-row">
+                  <input
+                    className="pd-switch"
+                    type="checkbox"
+                    checked={clearApiKey}
+                    onChange={(event) => { setClearApiKey(event.target.checked); setSaved(false) }}
+                  />
+                  <span>{t('console.settings.managerClearKey')}</span>
+                </label>
+              ) : null}
+            </>
           ) : null}
           <div className="settings-actions">
             <button type="button" className="button primary" disabled={!dirty || busy} onClick={() => void save()}>

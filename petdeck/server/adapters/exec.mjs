@@ -154,7 +154,7 @@ export function quoteForCmd(value) {
  * @returns {Promise<{status:number, stdout:string, stderr:string, error:boolean, summary:string}>}
  */
 export function runCli(cmd, args = [], opts = {}) {
-  const { input, timeout = 60000, spawnImpl = spawn, resolve = true, env = process.env } = opts;
+  const { input, timeout = 60000, spawnImpl = spawn, resolve = true, env = process.env, signal = null } = opts;
   const target = resolve ? resolveExecutable(cmd, { platform: opts.platform, env, isFileImpl: opts.isFile }) : { file: cmd, viaCmd: false };
   // preface is the shim's own argument (a node-script entry), never user text.
   const preface = target.preface ?? [];
@@ -168,7 +168,17 @@ export function runCli(cmd, args = [], opts = {}) {
     let settled = false;
     let child = null;
     let timer = null;
-    const finish = (r) => { if (!settled) { settled = true; if (timer) clearTimeout(timer); resolvePromise(r); } };
+    const onAbort = () => {
+      try { child?.kill('SIGKILL'); } catch { /* ignore */ }
+      finish({ status: -1, stdout: stdout.read(), stderr: stderr.read(), error: true, summary: 'aborted' });
+    };
+    const finish = (r) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      signal?.removeEventListener?.('abort', onAbort);
+      resolvePromise(r);
+    };
     const spawnSummary = (e) => (e && typeof e.code === 'string' && /^[A-Z0-9_]+$/.test(e.code) ? 'spawn-error:' + e.code : 'spawn-error');
     try {
       child = spawnImpl(spawnCmd, spawnArgs, { shell: false, stdio: ['pipe', 'pipe', 'pipe'] });
@@ -177,6 +187,8 @@ export function runCli(cmd, args = [], opts = {}) {
     }
     const stdout = utf8Tail();
     const stderr = utf8Tail();
+    if (signal?.aborted) return onAbort();
+    signal?.addEventListener?.('abort', onAbort, { once: true });
     timer = setTimeout(() => {
       try { child.kill('SIGKILL'); } catch { /* ignore */ }
       finish({ status: -1, stdout: stdout.read(), stderr: stderr.read(), error: true, summary: 'timeout' });

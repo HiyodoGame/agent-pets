@@ -59,6 +59,87 @@ test('manager patch: provider switch adopts its preset and validates URLs', () =
   assert.throws(() => normalizeManagerPatch({ temperature: -0.1 }, switched), (error) => error.code === 'INVALID_INPUT');
 });
 
+test('manager client: an external abort reports MANAGER_CANCELLED', async () => {
+  const controller = new AbortController();
+  const fetchImpl = async (_url, init) => new Promise((_resolve, reject) => {
+    init.signal.addEventListener('abort', () => {
+      reject(Object.assign(new Error('aborted'), { name: 'AbortError' }));
+    }, { once: true });
+  });
+  const client = createManagerClient({
+    getConfig: () => ({ provider: 'openai', baseUrl: 'https://manager.example/v1', model: 'gpt-test', apiKey: 'sk-secret', temperature: 0.3, timeoutMs: 60_000, ready: true }),
+    fetchImpl,
+  });
+  const pending = client.chat({ messages: [{ role: 'user', content: 'hi' }], signal: controller.signal });
+  controller.abort();
+  await assert.rejects(pending, (error) => error.code === 'MANAGER_CANCELLED' && error.status === 499);
+});
+
+test('manager client: timeout still reports MANAGER_TIMEOUT', async () => {
+  const fetchImpl = async (_url, init) => new Promise((_resolve, reject) => {
+    init.signal.addEventListener('abort', () => {
+      reject(Object.assign(new Error('timeout'), { name: 'TimeoutError' }));
+    }, { once: true });
+  });
+  const client = createManagerClient({
+    getConfig: () => ({ provider: 'openai', baseUrl: 'https://manager.example/v1', model: 'gpt-test', apiKey: 'sk-secret', temperature: 0.3, timeoutMs: 20, ready: true }),
+    fetchImpl,
+  });
+  await assert.rejects(
+    client.chat({ messages: [{ role: 'user', content: 'hi' }] }),
+    (error) => error.code === 'MANAGER_TIMEOUT' && error.status === 504,
+  );
+});
+
+test('manager client: Claude CLI provider runs the installed CLI without an API key', async () => {
+  const calls = [];
+  const client = createManagerClient({
+    getConfig: () => ({ provider: 'claude-cli', baseUrl: '', model: '', apiKey: '', temperature: 0.3, timeoutMs: 30_000, ready: true }),
+    runCliImpl: async (command, args, options) => {
+      calls.push({ command, args, options });
+      return { status: 0, stdout: '```json\n{"summary":"拆两个","tasks":[]}\n```', stderr: '', error: false, summary: '' };
+    },
+  });
+  const deltas = [];
+  const result = await client.chat({
+    messages: [{ role: 'system', content: '你是经理' }, { role: 'user', content: '拆任务' }],
+    tools: [PROPOSE_TASKS_TOOL],
+    stream: true,
+    onDelta: (text) => deltas.push(text),
+  });
+  assert.equal(calls[0].command, 'claude');
+  assert.equal(calls[0].args[0], '-p');
+  assert.match(calls[0].args.at(-1), /```json/);
+  assert.match(result.content, /"summary"/);
+  assert.deepEqual(deltas, [result.content]);
+  assert.deepEqual(result.toolCalls, []);
+});
+
+test('manager client: HTTP stream forwards deltas and accumulates the final content', async () => {
+  const encoder = new TextEncoder();
+  const body = new ReadableStream({
+    start(controller) {
+      controller.enqueue(encoder.encode('data: {"model":"gpt-test","choices":[{"delta":{"content":"你"}}]}\n\n'));
+      controller.enqueue(encoder.encode('data: {"choices":[{"delta":{"content":"好"}}]}\n\n'));
+      controller.enqueue(encoder.encode('data: [DONE]\n\n'));
+      controller.close();
+    },
+  });
+  const client = createManagerClient({
+    getConfig: () => ({ provider: 'openai', baseUrl: 'https://manager.example/v1', model: 'gpt-test', apiKey: 'sk-secret', temperature: 0.3, timeoutMs: 30_000, ready: true }),
+    fetchImpl: async () => ({ ok: true, status: 200, headers: { get: () => 'text/event-stream' }, body }),
+  });
+  const deltas = [];
+  const result = await client.chat({
+    messages: [{ role: 'user', content: 'hi' }],
+    stream: true,
+    onDelta: (text) => deltas.push(text),
+  });
+  assert.equal(result.content, '你好');
+  assert.equal(result.model, 'gpt-test');
+  assert.deepEqual(deltas, ['你', '好']);
+});
+
 test('manager client: sends auth, tools and maps structured tool calls', async () => {
   const calls = [];
   const fetchImpl = async (url, init) => {

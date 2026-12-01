@@ -189,8 +189,6 @@ export function TodayPage() {
         <div className="today-stat" role="listitem"><strong className="tabular-nums">{counts.done}</strong><span>{t('console.status.completed')}</span></div>
       </div>
 
-      <ObservedSessionsPanel />
-
       <div className="today-workbench">
         <ManagerPanel projects={projects} onDispatched={refreshAll} />
         <div className="today-main">
@@ -274,6 +272,8 @@ export function TodayPage() {
           </div>
         </div>
       </div>
+
+      <ObservedSessionsPanel />
 
       {newTaskOpen && (
         <NewTaskDialog

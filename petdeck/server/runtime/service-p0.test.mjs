@@ -206,3 +206,79 @@ test('agents: permission semantics are exposed to the console', async (t) => {
   const claude = agents.find((agent) => agent.id === 'claude-code');
   assert.equal(claude.capabilities.permissionModeSemantics.bypassPermissions, 'bypass');
 });
+
+test('follow-up: stops the active run and resumes the same session with the instruction', async (t) => {
+  const { service, supervisor } = makeService(t, [makeAdapter('claude-code', { acceptEdits: 'autoEdits' })]);
+  const { project } = await service.registerProject({ projectPath: tempDir('proj') });
+  const task = service.createTask({ projectId: project.id, title: 'Steer', prompt: 'do it' });
+  await service.startTask(task.id, { allowUnisolated: true });
+  supervisor.record.runs[0].emit('run.started', { sessionId: 'sess-follow' });
+  const result = await service.followUpTask(task.id, { message: '只改首页，不要动组件结构' });
+  assert.equal(supervisor.record.starts.length, 2);
+  assert.match(String(supervisor.record.starts[1].args.join(' ')), /只改首页/);
+  assert.equal(result.status, 'starting');
+  assert.equal(service.getTaskDetail(task.id).task.status, 'running');
+  assert.equal(service.getTaskDetail(task.id).task.session_id, 'sess-follow');
+});
+
+test('manager threads: messages are scoped by project and cancel is a no-op when idle', async (t) => {
+  const { service } = makeService(t, [makeAdapter('claude-code', { acceptEdits: 'autoEdits' })]);
+  const p1 = (await service.registerProject({ projectPath: tempDir('p1') })).project;
+  const p2 = (await service.registerProject({ projectPath: tempDir('p2') })).project;
+  service.db.insertManagerMessage({ role: 'user', content: 'global' });
+  service.db.insertManagerMessage({ role: 'user', content: 'one', projectId: p1.id });
+  service.db.insertManagerMessage({ role: 'user', content: 'two', projectId: p2.id });
+  const scoped = service.listManagerMessages({ projectId: p1.id }).map((message) => message.content).sort();
+  assert.deepEqual(scoped, ['global', 'one']);
+  assert.equal(service.listManagerMessages({ projectId: p2.id }).some((message) => message.content === 'one'), false);
+  assert.deepEqual(service.cancelManagerMessage(), { cancelled: false });
+});
+
+test('usage: agent-reported cost and tokens are stored per run and aggregated', async (t) => {
+  const { service, supervisor } = makeService(t, [makeAdapter('claude-code', { acceptEdits: 'autoEdits' })]);
+  const { project } = await service.registerProject({ projectPath: tempDir('proj') });
+  const task = service.createTask({ projectId: project.id, title: 'Usage', prompt: 'x' });
+  await service.startTask(task.id, { allowUnisolated: true });
+  const handle = supervisor.record.runs[0];
+  handle.emit('run.started', { sessionId: 'sess-usage' });
+  handle.emit('run.completed', {
+    sessionId: 'sess-usage',
+    result: 'done',
+    totalCostUsd: 0.12,
+    usage: { input_tokens: 100, output_tokens: 50, cache_read_input_tokens: 30 },
+  });
+  handle.exit({ code: 0, stopped: false });
+  await waitFor(() => service.activeCount === 0, 3000, 'run exits');
+  const usage = service.usageSummary({ days: 7 });
+  assert.equal(usage.totals.runs, 1);
+  assert.equal(usage.totals.costUsd, 0.12);
+  assert.equal(usage.totals.tokensIn, 100);
+  assert.equal(usage.totals.tokensOut, 50);
+  assert.equal(usage.totals.tokensCache, 30);
+  assert.equal(usage.byAgent[0].agent, 'claude-code');
+  assert.equal(usage.costReported, true);
+});
+
+test('per-agent settings: concurrency limits and model overrides reach the adapter', async (t) => {
+  const models = [];
+  const first = makeAdapter('agent-a', { acceptEdits: 'autoEdits' });
+  first.buildArgs = ({ model }) => { models.push(model); return ['--fake']; };
+  const second = makeAdapter('agent-b', { acceptEdits: 'autoEdits' });
+  const { service, supervisor } = makeService(t, [first, second]);
+  service.updateSettings({ maxConcurrent: 2, agentLimits: { 'agent-a': 1 }, agentModels: { 'agent-a': 'sonnet-4' } });
+  const { project } = await service.registerProject({ projectPath: tempDir('proj') });
+  const a1 = service.createTask({ projectId: project.id, title: 'A1', prompt: 'x', agent: 'agent-a' });
+  const a2 = service.createTask({ projectId: project.id, title: 'A2', prompt: 'x', agent: 'agent-a' });
+  const b1 = service.createTask({ projectId: project.id, title: 'B1', prompt: 'x', agent: 'agent-b' });
+
+  await service.startTask(a1.id, { allowUnisolated: true });
+  const queued = await service.startTask(a2.id, { allowUnisolated: true });
+  assert.equal(queued.queued, true);
+  assert.equal(service.getTaskDetail(a2.id).task.status, 'queued');
+  await service.startTask(b1.id, { allowUnisolated: true });
+  assert.equal(supervisor.record.starts.length, 2);
+  assert.equal(models[0], 'sonnet-4');
+
+  assert.throws(() => service.updateSettings({ agentLimits: { 'agent-a': 9 } }), (error) => error.code === 'INVALID_INPUT');
+  assert.throws(() => service.updateSettings({ agentModels: { 'agent-a': 'bad model!' } }), (error) => error.code === 'INVALID_INPUT');
+});

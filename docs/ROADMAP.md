@@ -42,6 +42,19 @@
 - [x] 消除项目分组的两个噪声源（2026-11-20 审计新增）：① `%TEMP%\` 下的接力注入临时目录被当作真实项目；② 父子目录拆成两个项目。口径定为「子目录归并到最近的 git 工作树根，系统临时目录单独成桶（临时目录内的真 git 检出仍按项目处理）」，实现于 `server/project-root.mjs` + `server/bridge.mjs` + `src/adapters/session-identity.ts`；真实生产包面板从 13 个项目降到 12 个，`CatWanted` 合并为 6 会话，出现「临时目录」桶。
 - [x] 修复暂停/继续从未真正生效（2026-11-25 全面检查新增）：`server/runtime/process-control.mjs` 用 `-Command -` 把脚本经 stdin 交给 Windows PowerShell 5.1，C# here-string 吞掉剩余输入后 exit 0，任务被标为「已暂停」而 Agent 继续运行；改为 `-EncodedCommand` 后以真实进程树验证挂起/恢复（挂起窗口 CPU 时间为 0），同时补 process-control 脚本/结果映射与 supervisor 挂起接线单测。边界：未在 Tauri 面板上点击复核，证据见[真机实测矩阵](真机实测矩阵.md#2026-11-25-暂停继续真实进程树验证非-tauri-ui)。
 
+### P1 商用功能（2026-12-01 实施，未发布）
+
+- [x] 项目详情页：项目元信息、任务分组、运行/待处理/验收/合并统计、最近活动与项目内新建任务。
+- [x] 每 Agent 并发上限与默认模型（Claude Code 支持 `--model`；其他 Agent 明确标注不支持）。
+- [x] 运行中补话/纠偏：停止当前运行后基于同一会话续接，并关闭未回答决策。
+- [x] 经理对话按项目隔离；经理请求可取消。
+- [x] 经理流式输出（OpenAI 兼容 SSE）与 Claude Code CLI 订阅后端（无需 API Key）。
+- [x] 汇报页用量与成本卡（近 7/30 天、按 Agent 拆分；SQLite v7 持久化 run 的 cost/token）。
+- [x] 对比度基线与门禁（`npm run check:contrast`，接入 CI/Desktop/Release）；10px 元信息提升到 11px；今日页与设置页顺序调整。
+- [x] 商用方向与清单：开源核心 + 商业版、Windows 优先、Authenticode 接入说明、隐私/Beta 清单（[商用化准备](商用化准备.md)）。
+- [x] 真实 CLI 契约检查脚本（`check:cli-contracts`，本机运行）与 UI E2E（Playwright 演示模式冒烟，接入 CI）。
+- [ ] 商业版功能边界与许可证法律评审（需外部评审后执行）。
+
 ### 商用前 P0 加固（2026-12-01 实施，未发布）
 
 - [x] 权限语义如实标注，非 git 自动写入需显式确认（服务端 `UNISOLATED_APPROVAL_REQUIRED`）。

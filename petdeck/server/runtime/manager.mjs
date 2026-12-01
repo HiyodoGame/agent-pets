@@ -2,12 +2,14 @@
 // that turn project/task facts into proposals and daily reports. The manager has
 // no dispatch/merge/stop tools by construction: it can only propose work, and a
 // proposal reaches the runtime only after the user confirms it in the UI.
+import { guardDash, runCli } from '../adapters/exec.mjs';
 
 export const MANAGER_PROVIDERS = {
-  openai: { id: 'openai', label: 'OpenAI 兼容', baseUrl: 'https://api.openai.com/v1', requiresKey: true },
-  ollama: { id: 'ollama', label: 'Ollama', baseUrl: 'http://127.0.0.1:11434/v1', requiresKey: false },
-  lmstudio: { id: 'lmstudio', label: 'LM Studio', baseUrl: 'http://127.0.0.1:1234/v1', requiresKey: false },
-  custom: { id: 'custom', label: '自定义端点', baseUrl: '', requiresKey: false },
+  openai: { id: 'openai', label: 'OpenAI 兼容', baseUrl: 'https://api.openai.com/v1', requiresKey: true, kind: 'http' },
+  ollama: { id: 'ollama', label: 'Ollama', baseUrl: 'http://127.0.0.1:11434/v1', requiresKey: false, kind: 'http' },
+  lmstudio: { id: 'lmstudio', label: 'LM Studio', baseUrl: 'http://127.0.0.1:1234/v1', requiresKey: false, kind: 'http' },
+  custom: { id: 'custom', label: '自定义端点', baseUrl: '', requiresKey: false, kind: 'http' },
+  'claude-cli': { id: 'claude-cli', label: 'Claude Code CLI（订阅）', baseUrl: '', requiresKey: false, kind: 'cli', command: 'claude' },
 };
 
 export const MANAGER_DEFAULTS = {
@@ -53,7 +55,7 @@ export function providerPreset(provider) {
 export function resolveManagerConfig(stored = {}, env = process.env) {
   const provider = MANAGER_PROVIDERS[stored.provider] ? stored.provider : MANAGER_DEFAULTS.provider;
   const preset = providerPreset(provider);
-  const baseUrl = text(stored.baseUrl, 500) || preset.baseUrl || MANAGER_DEFAULTS.baseUrl;
+  const baseUrl = text(stored.baseUrl, 500) || preset.baseUrl || (preset.kind === 'cli' ? '' : MANAGER_DEFAULTS.baseUrl);
   const model = text(stored.model, 200);
   const storedKey = text(stored.apiKey, 4000);
   // OPENAI_API_KEY is provider-specific: never implicitly send it to a custom origin.
@@ -75,7 +77,7 @@ export function resolveManagerConfig(stored = {}, env = process.env) {
     apiKeySource: storedKey ? 'settings' : apiKey ? 'environment' : 'none',
     temperature,
     timeoutMs,
-    ready: Boolean(baseUrl && model && (apiKey || !preset.requiresKey)),
+    ready: preset.kind === 'cli' ? true : Boolean(baseUrl && model && (apiKey || !preset.requiresKey)),
   };
 }
 
@@ -127,18 +129,110 @@ function chatEndpoint(baseUrl) {
   return /\/chat\/completions$/i.test(trimmed) ? trimmed : trimmed + '/chat/completions';
 }
 
-/** OpenAI-compatible client. Injected fetch keeps the unit tests hermetic. */
-export function createManagerClient({ getConfig, fetchImpl = globalThis.fetch } = {}) {
-  async function chat({ messages, tools = null, toolChoice = 'auto', temperature = null, maxTokens = 1600 } = {}) {
+function buildCliPrompt(messages, wantsProposal) {
+  const system = messages.filter((message) => message.role === 'system').map((message) => message.content).join('\n\n');
+  const conversation = messages
+    .filter((message) => message.role !== 'system')
+    .map((message) => (message.role === 'assistant' ? '助手' : '用户') + '：' + message.content)
+    .join('\n\n');
+  const suffix = wantsProposal
+    ? '\n\n如果这次需要拆任务，请在回答末尾输出一个 ```json 代码块，结构为：\n'
+      + '{"summary":"一句话说明","tasks":[{"ref":"t1","title":"...","prompt":"完整任务说明","acceptance":"验收标准","agent":"claude-code","depends_on":[]}]}\n'
+      + '只生成提案，不要声称已派发。'
+    : '';
+  return [system, '对话：', conversation, suffix].join('\n\n').slice(0, 24_000);
+}
+
+async function cliChat({ config, messages, tools, signal, onDelta, runCliImpl }) {
+  const preset = providerPreset(config.provider);
+  const prompt = buildCliPrompt(messages, Boolean(tools?.length));
+  const args = ['-p'];
+  if (config.model) args.push('--model', guardDash(config.model));
+  args.push(guardDash(prompt));
+  const result = await runCliImpl(preset.command ?? 'claude', args, { timeout: config.timeoutMs, signal });
+  if (result.summary === 'aborted' || signal?.aborted) {
+    throw new ManagerClientError('MANAGER_CANCELLED', 'manager request cancelled', 499);
+  }
+  if (result.error || result.status !== 0) {
+    throw new ManagerClientError('MANAGER_CLI_ERROR', 'manager CLI failed (' + (result.summary || 'unknown') + ')', 502);
+  }
+  const content = String(result.stdout ?? '').trim();
+  onDelta?.(content);
+  return { content, toolCalls: [], model: config.model || config.provider, usage: null };
+}
+
+async function readSseChat(response, onDelta) {
+  const reader = response.body?.getReader();
+  if (!reader) throw new ManagerClientError('MANAGER_BAD_RESPONSE', 'manager stream has no body', 502);
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let content = '';
+  let model = null;
+  let usage = null;
+  const toolMap = new Map();
+  const handleData = (data) => {
+    if (!data || data === '[DONE]') return;
+    let chunk;
+    try { chunk = JSON.parse(data); } catch { return; }
+    model = chunk.model ?? model;
+    usage = chunk.usage ?? usage;
+    const delta = chunk.choices?.[0]?.delta ?? {};
+    if (typeof delta.content === 'string' && delta.content) {
+      content += delta.content;
+      onDelta?.(delta.content);
+    }
+    for (const call of Array.isArray(delta.tool_calls) ? delta.tool_calls : []) {
+      const index = Number(call.index ?? 0);
+      const state = toolMap.get(index) ?? { id: null, name: null, arguments: '' };
+      if (call.id) state.id = call.id;
+      if (call.function?.name && !state.name) state.name = call.function.name;
+      if (call.function?.arguments) state.arguments += call.function.arguments;
+      toolMap.set(index, state);
+    }
+  };
+  const drain = (flush = false) => {
+    const normalized = buffer.replace(/\r/g, '');
+    const parts = normalized.split('\n\n');
+    buffer = flush ? '' : (parts.pop() ?? '');
+    for (const part of flush ? [normalized].filter(Boolean) : parts) {
+      for (const line of part.split('\n')) {
+        const trimmed = line.trim();
+        if (trimmed.startsWith('data:')) handleData(trimmed.slice(5).trim());
+      }
+    }
+  };
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    drain();
+  }
+  buffer += decoder.decode();
+  drain(true);
+  const toolCalls = [...toolMap.values()].filter((call) => call.name);
+  return {
+    content: stripToolCallEcho(content, toolCalls),
+    toolCalls,
+    model,
+    usage,
+  };
+}
+
+/** OpenAI-compatible client plus a subscription CLI backend. Injected fetch keeps
+ *  the unit tests hermetic. */
+export function createManagerClient({ getConfig, fetchImpl = globalThis.fetch, runCliImpl = runCli } = {}) {
+  async function chat({ messages, tools = null, toolChoice = 'auto', temperature = null, maxTokens = 1600, signal = null, stream = false, onDelta = null } = {}) {
     const config = getConfig();
     if (!config.ready) throw new ManagerClientError('MANAGER_NOT_CONFIGURED', 'manager model is not configured', 409);
-    if (!config.apiKey && providerPreset(config.provider).requiresKey) {
+    const preset = providerPreset(config.provider);
+    if (preset.kind === 'cli') return cliChat({ config, messages, tools, signal, onDelta, runCliImpl });
+    if (!config.apiKey && preset.requiresKey) {
       throw new ManagerClientError('MANAGER_KEY_MISSING', 'manager API key is not configured', 409);
     }
     const body = {
       model: config.model,
       messages,
-      stream: false,
+      stream: Boolean(stream),
       temperature: temperature == null ? config.temperature : Math.max(0, Math.min(2, Number(temperature))),
     };
     if (maxTokens) body.max_tokens = Math.max(16, Math.min(8000, Math.trunc(maxTokens)));
@@ -146,30 +240,45 @@ export function createManagerClient({ getConfig, fetchImpl = globalThis.fetch } 
     const headers = { 'Content-Type': 'application/json' };
     if (config.apiKey) headers.Authorization = 'Bearer ' + config.apiKey;
     let response;
+    const timeoutSignal = AbortSignal.timeout(config.timeoutMs);
+    const requestSignal = signal ? AbortSignal.any([timeoutSignal, signal]) : timeoutSignal;
     try {
       response = await fetchImpl(chatEndpoint(config.baseUrl), {
         method: 'POST',
         headers,
         body: JSON.stringify(body),
-        signal: AbortSignal.timeout(config.timeoutMs),
+        signal: requestSignal,
       });
     } catch (error) {
-      const aborted = error?.name === 'TimeoutError' || error?.name === 'AbortError';
-      throw new ManagerClientError(aborted ? 'MANAGER_TIMEOUT' : 'MANAGER_UNREACHABLE',
-        aborted ? 'manager request timed out' : 'cannot reach the manager endpoint: ' + (error?.message ?? String(error)), 504);
+      const cancelled = Boolean(signal?.aborted);
+      const aborted = cancelled || error?.name === 'TimeoutError' || error?.name === 'AbortError';
+      throw new ManagerClientError(
+        cancelled ? 'MANAGER_CANCELLED' : aborted ? 'MANAGER_TIMEOUT' : 'MANAGER_UNREACHABLE',
+        cancelled ? 'manager request cancelled' : aborted ? 'manager request timed out' : 'cannot reach the manager endpoint: ' + (error?.message ?? String(error)),
+        cancelled ? 499 : 504,
+      );
+    }
+    if (!response.ok) {
+      const raw = await response.text().catch(() => '');
+      let payload = null;
+      try { payload = raw ? JSON.parse(raw) : null; } catch { /* handled below */ }
+      const detail = text(payload?.error?.message || payload?.message || raw, 500);
+      throw new ManagerClientError('MANAGER_HTTP_ERROR', 'manager endpoint returned HTTP ' + response.status + (detail ? ': ' + detail : ''), 502, { status: response.status });
+    }
+    if (stream && String(response.headers?.get?.('content-type') ?? '').includes('text/event-stream')) {
+      const result = await readSseChat(response, onDelta);
+      return { ...result, model: result.model ?? config.model };
     }
     let payload = null;
     const raw = await response.text().catch(() => '');
     try { payload = raw ? JSON.parse(raw) : null; } catch { /* handled below */ }
-    if (!response.ok) {
-      const detail = text(payload?.error?.message || payload?.message || raw, 500);
-      throw new ManagerClientError('MANAGER_HTTP_ERROR', 'manager endpoint returned HTTP ' + response.status + (detail ? ': ' + detail : ''), 502, { status: response.status });
-    }
     if (!payload) throw new ManagerClientError('MANAGER_BAD_RESPONSE', 'manager endpoint returned an unreadable response', 502);
     const message = payload?.choices?.[0]?.message ?? {};
     const toolCalls = Array.isArray(message.tool_calls) ? message.tool_calls : [];
+    const content = stripToolCallEcho(typeof message.content === 'string' ? message.content : '', toolCalls);
+    if (stream && content) onDelta?.(content);
     return {
-      content: stripToolCallEcho(typeof message.content === 'string' ? message.content : '', toolCalls),
+      content,
       toolCalls: toolCalls.map((call) => ({
         id: call?.id ?? null,
         name: call?.function?.name ?? null,

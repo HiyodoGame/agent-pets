@@ -79,6 +79,7 @@ jobs:
           npm test
           npm run lint
           npm run build
+          npm run check:contrast
           cargo fmt --check --manifest-path src-tauri/Cargo.toml
           cargo test --manifest-path src-tauri/Cargo.toml
       # The private key is exposed only to the lockfile-pinned local Tauri CLI.

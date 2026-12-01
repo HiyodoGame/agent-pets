@@ -142,6 +142,7 @@ export interface AgentCapabilities {
   resume: boolean
   suspend: boolean
   decisions: boolean
+  modelConfig?: boolean
   permissionModes: string[]
   permissionModeSemantics?: Record<string, PermissionModeSemantic>
 }
@@ -158,6 +159,8 @@ export interface RuntimeSettings {
   maxConcurrent: number
   decisionTimeoutMinutes: number
   decisionSound: boolean
+  agentLimits: Record<string, number>
+  agentModels: Record<string, string>
 }
 
 export interface ManagerProvider {
@@ -165,6 +168,7 @@ export interface ManagerProvider {
   label: string
   baseUrl: string
   requiresKey: boolean
+  kind?: 'http' | 'cli'
 }
 
 export type ManagerApiKeySource = 'settings' | 'environment' | 'none'
@@ -203,6 +207,7 @@ export interface ManagerMessage {
   role: ManagerMessageRole
   content: string
   proposal_id: string | null
+  project_id?: string | null
   meta: Record<string, unknown>
   created_at: number
 }
@@ -431,6 +436,23 @@ export async function resumeTask(taskId: string, options: { allowUnisolated?: bo
   return body.run
 }
 
+export interface FollowUpResult {
+  task: Task
+  runId?: string | null
+  status?: TaskStatus | 'starting'
+  queued?: boolean
+}
+
+/** Stop the current run (if any) and resume the same session with a new instruction. */
+export async function followUpTask(taskId: string, message: string, options: { allowUnisolated?: boolean } = {}): Promise<FollowUpResult> {
+  const body = await request<{ ok: true } & FollowUpResult>('/api/runtime/tasks/' + encodeURIComponent(taskId) + '/followup', jsonInit('POST', {
+    message,
+    allowUnisolated: options.allowUnisolated === true,
+  }), 30_000)
+  const { ok: _ok, ...result } = body
+  return result
+}
+
 export async function pauseTask(taskId: string): Promise<TaskDetail> {
   return request<TaskDetail>('/api/runtime/tasks/' + encodeURIComponent(taskId) + '/pause', jsonInit('POST', {}))
 }
@@ -557,8 +579,14 @@ export async function testManager(): Promise<ManagerTestResult> {
   return request<{ ok: true } & ManagerTestResult>('/api/runtime/manager/test', jsonInit('POST', {}), 60_000)
 }
 
-export async function listManagerMessages(limit = 100): Promise<ManagerMessage[]> {
-  const body = await request<{ ok: true; messages: ManagerMessage[] }>('/api/runtime/manager/messages?limit=' + limit)
+export async function cancelManagerMessage(): Promise<boolean> {
+  const body = await request<{ ok: true; cancelled: boolean }>('/api/runtime/manager/cancel', jsonInit('POST', {}))
+  return body.cancelled
+}
+
+export async function listManagerMessages(limit = 100, projectId: string | null = null): Promise<ManagerMessage[]> {
+  const query = '?limit=' + limit + (projectId ? '&projectId=' + encodeURIComponent(projectId) : '')
+  const body = await request<{ ok: true; messages: ManagerMessage[] }>('/api/runtime/manager/messages' + query)
   return body.messages
 }
 
@@ -569,6 +597,94 @@ export async function sendManagerMessage(input: { content: string; projectId?: s
   }), 120_000)
   const { ok: _ok, ...result } = body
   return result
+}
+
+export interface ManagerStreamHandlers {
+  onDelta?: (text: string) => void
+  signal?: AbortSignal
+}
+
+/** Stream the manager reply through SSE. Falls back to the non-stream endpoint only
+ *  when the bridge does not expose the stream route. */
+export async function sendManagerMessageStream(
+  input: { content: string; projectId?: string | null },
+  handlers: ManagerStreamHandlers = {},
+): Promise<ManagerReply> {
+  if (runtimeDemo()) {
+    const body = demoRequest<{ ok: true } & ManagerReply>('/api/runtime/manager/messages', {
+      method: 'POST',
+      body: JSON.stringify({ content: input.content, projectId: input.projectId ?? null }),
+    })
+    handlers.onDelta?.(body.message.content)
+    const { ok: _ok, ...result } = body
+    return result
+  }
+  const { url } = bridgeConfigSnapshot()
+  let response: Response
+  try {
+    response = await fetch(url + '/api/runtime/manager/messages/stream', {
+      method: 'POST',
+      headers: { ...headers(), 'Content-Type': 'application/json' },
+      body: JSON.stringify(input),
+      signal: handlers.signal ?? null,
+    })
+  } catch (error) {
+    const aborted = error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError')
+    throw new RuntimeClientError(aborted ? 'timeout' : 'network error', 0, aborted ? 'TIMEOUT' : 'NETWORK')
+  }
+  if (response.status === 404) throw new RuntimeClientError('stream unsupported', 404, 'STREAM_UNSUPPORTED')
+  if (!response.ok || !response.body) {
+    throw new RuntimeClientError('manager stream failed', response.status, 'MANAGER_STREAM_FAILED')
+  }
+  const reader = response.body.getReader()
+  const decoder = new TextDecoder()
+  let buffer = ''
+  let eventName = 'message'
+  let dataLines: string[] = []
+  const dispatch = (): ManagerReply | null => {
+    if (!dataLines.length) { eventName = 'message'; return null }
+    const raw = dataLines.join('\n')
+    dataLines = []
+    let payload: unknown = null
+    try { payload = JSON.parse(raw) } catch { payload = null }
+    const name = eventName
+    eventName = 'message'
+    if (name === 'delta') {
+      const text = (payload as { text?: unknown } | null)?.text
+      if (typeof text === 'string') handlers.onDelta?.(text)
+      return null
+    }
+    if (name === 'done') return payload as ManagerReply
+    if (name === 'error') {
+      const record = payload as { code?: unknown; message?: unknown; status?: unknown } | null
+      throw new RuntimeClientError(
+        typeof record?.message === 'string' ? record.message : 'manager request failed',
+        typeof record?.status === 'number' ? record.status : 502,
+        typeof record?.code === 'string' ? record.code : 'MANAGER_ERROR',
+      )
+    }
+    return null
+  }
+  for (;;) {
+    const { done, value } = await reader.read()
+    if (done) break
+    buffer += decoder.decode(value, { stream: true }).replace(/\r/g, '')
+    let index = buffer.indexOf('\n\n')
+    while (index >= 0) {
+      const block = buffer.slice(0, index)
+      buffer = buffer.slice(index + 2)
+      for (const line of block.split('\n')) {
+        if (line.startsWith('event:')) eventName = line.slice(6).trim()
+        else if (line.startsWith('data:')) dataLines.push(line.slice(5).trim())
+      }
+      const result = dispatch()
+      if (result) return result
+      index = buffer.indexOf('\n\n')
+    }
+  }
+  const result = dispatch()
+  if (result) return result
+  throw new RuntimeClientError('manager stream ended without a result', 502, 'MANAGER_STREAM_ENDED')
 }
 
 export async function listProposals(status = 'pending'): Promise<Proposal[]> {
@@ -742,6 +858,31 @@ export async function exportDiagnostics(): Promise<DiagnosticsExport> {
   return { path: body.path, bytes: body.bytes, files: body.files }
 }
 // --- M5 W3: storage usage and retention -------------------------------------
+
+export interface UsageTotals {
+  runs: number
+  costUsd: number
+  tokensIn: number
+  tokensOut: number
+  tokensCache: number
+}
+
+export interface UsageByAgent extends UsageTotals { agent: string; costReported: boolean }
+export interface UsageByDay extends UsageTotals { date: string }
+
+export interface UsageSummary {
+  days: number
+  since: number
+  totals: UsageTotals
+  byAgent: UsageByAgent[]
+  byDay: UsageByDay[]
+  costReported: boolean
+}
+
+export async function getUsage(days = 7): Promise<UsageSummary> {
+  const body = await request<{ ok: true; usage: UsageSummary }>('/api/runtime/usage?days=' + days, {}, 15_000)
+  return body.usage
+}
 
 export interface StorageUsage {
   dataDir: string

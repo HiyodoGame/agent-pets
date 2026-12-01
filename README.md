@@ -44,6 +44,8 @@ npm --prefix petdeck run typecheck
 npm --prefix petdeck test
 npm --prefix petdeck run lint
 npm --prefix petdeck run build
+npm --prefix petdeck run check:contrast
+npm --prefix petdeck run test:e2e
 cargo fmt --check --manifest-path petdeck/src-tauri/Cargo.toml
 cargo test --manifest-path petdeck/src-tauri/Cargo.toml
 ```

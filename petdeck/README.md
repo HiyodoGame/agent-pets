@@ -121,7 +121,8 @@ VITE_PETDECK_BRIDGE_TOKEN=<本地随机值> npm run dev
 ## 质量门
 
 ```bash
-npm run docs:check && npm run typecheck && npm test && npm run lint && npm run build
+npm run docs:check && npm run typecheck && npm test && npm run lint && npm run build && npm run check:contrast
+npx playwright install chromium && npm run test:e2e
 cargo fmt --check --manifest-path src-tauri/Cargo.toml
 cargo test --manifest-path src-tauri/Cargo.toml
 npm run tauri:build -- --no-bundle

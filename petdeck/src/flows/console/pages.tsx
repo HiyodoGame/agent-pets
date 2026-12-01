@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { useNavigate } from 'react-router-dom'
+import { Link, useNavigate } from 'react-router-dom'
 import { Bot, AlertTriangle, Check, Eye, FolderGit2, FolderPlus, Loader2, Plus, Settings2, Trash2, X } from 'lucide-react'
 import {
   deleteProject,
@@ -22,6 +22,7 @@ import { EmptyState, TaskStatusBadge } from './task-bits.tsx'
 import { AddProjectDialog } from './add-project-dialog.tsx'
 import { NewTaskDialog } from './new-task-dialog.tsx'
 import { ReportsView } from './reports-view.tsx'
+import { UsageCard } from './usage-card.tsx'
 import { ManagerSettingsSection } from './manager-settings.tsx'
 import { RuntimeStatusCard } from './runtime-status-card.tsx'
 import { StorageCard } from './storage-card.tsx'
@@ -83,14 +84,16 @@ export function ProjectsPage() {
           <div className="project-grid">
             {projects.map((project) => (
               <article className="panel-card project-card" key={project.id}>
-                <header className="project-card-head">
-                  <div className="project-icon" data-kind={project.kind}><FolderGit2 aria-hidden="true" /></div>
-                  <div>
-                    <h2>{project.name}</h2>
-                    <span>{project.kind === 'git' ? t('console.projects.git') : t('console.projects.dir')}</span>
-                  </div>
-                </header>
-                <p className="project-path" title={project.path}>{project.path}</p>
+                <Link className="project-card-link" to={'/projects/' + project.id}>
+                  <header className="project-card-head">
+                    <div className="project-icon" data-kind={project.kind}><FolderGit2 aria-hidden="true" /></div>
+                    <div>
+                      <h2>{project.name}</h2>
+                      <span>{project.kind === 'git' ? t('console.projects.git') : t('console.projects.dir')}</span>
+                    </div>
+                  </header>
+                  <p className="project-path" title={project.path}>{project.path}</p>
+                </Link>
                 <footer className="project-card-foot">
                   <span>{t('console.projects.added')} {formatRelative(project.created_at, locale)}</span>
                   <span className="project-id" title={project.id}>{project.id.slice(0, 8)}</span>
@@ -288,6 +291,7 @@ export function ReportsPage() {
           <p className="console-subtitle">{t('console.reports.subtitle')}</p>
         </div>
       </header>
+      <UsageCard />
       <ReportsView />
     </section>
   )
@@ -296,6 +300,7 @@ export function ReportsPage() {
 export function SettingsPage() {
   const [settings, setSettings] = useState<RuntimeSettings | null>(null)
   const [draft, setDraft] = useState<RuntimeSettings | null>(null)
+  const [agents, setAgents] = useState<AgentInfo[]>([])
   const [loading, setLoading] = useState(true)
   const [busy, setBusy] = useState(false)
   const [saved, setSaved] = useState(false)
@@ -313,6 +318,14 @@ export function SettingsPage() {
       .finally(() => { if (!disposed) setLoading(false) })
     return () => { disposed = true }
   }, [loadTick])
+
+  useEffect(() => {
+    let disposed = false
+    listAgents()
+      .then((next) => { if (!disposed) setAgents(next) })
+      .catch(() => { /* the scheduler card still works without the matrix */ })
+    return () => { disposed = true }
+  }, [])
 
   async function save() {
     if (!draft || busy) return
@@ -334,8 +347,26 @@ export function SettingsPage() {
   const dirty = Boolean(draft && settings && (
     draft.maxConcurrent !== settings.maxConcurrent ||
     draft.decisionTimeoutMinutes !== settings.decisionTimeoutMinutes ||
-    draft.decisionSound !== settings.decisionSound
+    draft.decisionSound !== settings.decisionSound ||
+    JSON.stringify(draft.agentLimits ?? {}) !== JSON.stringify(settings.agentLimits ?? {}) ||
+    JSON.stringify(draft.agentModels ?? {}) !== JSON.stringify(settings.agentModels ?? {})
   ))
+
+  function patchAgentLimit(agentId: string, value: string) {
+    if (!draft) return
+    const limits = { ...(draft.agentLimits ?? {}) }
+    if (value.trim() === '') delete limits[agentId]
+    else limits[agentId] = Number(value)
+    setDraft({ ...draft, agentLimits: limits })
+  }
+
+  function patchAgentModel(agentId: string, value: string) {
+    if (!draft) return
+    const models = { ...(draft.agentModels ?? {}) }
+    if (value.trim() === '') delete models[agentId]
+    else models[agentId] = value
+    setDraft({ ...draft, agentModels: models })
+  }
 
   return (
     <section className="console-page">
@@ -349,7 +380,6 @@ export function SettingsPage() {
       {error && <p className="console-banner error" role="alert">{error}</p>}
       <div className="settings-stack">
         <RuntimeStatusCard />
-        <StorageCard />
         <section className="panel-card">
           <header className="panel-card-head"><h2><Settings2 aria-hidden="true" />{t('console.settings.schedulerTitle')}</h2></header>
           {loading && !draft ? <div className="page-loading"><Loader2 className="spin" aria-hidden="true" />{t('common.loading')}</div> : !draft ? (
@@ -389,6 +419,43 @@ export function SettingsPage() {
                 />
                 <span>{t('console.settings.decisionSound')}</span>
               </label>
+              {agents.length > 0 ? (
+                <div className="agent-settings">
+                  <div className="agent-settings-head">
+                    <strong>{t('console.settings.agentLimitsTitle')}</strong>
+                    <span className="field-hint">{t('console.settings.agentLimitsHint')}</span>
+                  </div>
+                  {agents.map((agent) => (
+                    <div className="agent-settings-row" key={agent.id}>
+                      <span className="agent-settings-name">{agent.name}</span>
+                      <label className="field">
+                        <span>{t('console.settings.agentLimit')}</span>
+                        <input
+                          type="number"
+                          min={1}
+                          max={8}
+                          value={draft.agentLimits?.[agent.id] ?? ''}
+                          placeholder={t('console.settings.agentLimitPlaceholder', { n: draft.maxConcurrent })}
+                          onChange={(event) => patchAgentLimit(agent.id, event.target.value)}
+                        />
+                      </label>
+                      {agent.capabilities.modelConfig ? (
+                        <label className="field">
+                          <span>{t('console.settings.agentModel')}</span>
+                          <input
+                            value={draft.agentModels?.[agent.id] ?? ''}
+                            placeholder={t('console.settings.agentModelPlaceholder')}
+                            spellCheck={false}
+                            onChange={(event) => patchAgentModel(agent.id, event.target.value)}
+                          />
+                        </label>
+                      ) : (
+                        <span className="field-hint agent-model-unsupported">{t('console.settings.agentModelUnsupported')}</span>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              ) : null}
               <div className="settings-actions">
                 <button type="button" className="button primary" disabled={!dirty || busy} onClick={() => void save()}>
                   {busy ? <Loader2 className="spin" aria-hidden="true" /> : null}
@@ -400,6 +467,7 @@ export function SettingsPage() {
           )}
         </section>
         <ManagerSettingsSection />
+        <StorageCard />
         <UpdateCard />
       </div>
     </section>

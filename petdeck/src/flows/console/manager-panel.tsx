@@ -2,12 +2,15 @@ import { useEffect, useId, useMemo, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { Bot, Check, ChevronDown, Loader2, Pencil, Send, Settings2, Sparkles, X } from 'lucide-react'
 import {
+  cancelManagerMessage,
   confirmProposal,
   getManagerSettings,
   listManagerMessages,
   listProposals,
   rejectProposal,
+  RuntimeClientError,
   sendManagerMessage,
+  sendManagerMessageStream,
   updateProposal,
   type ManagerMessage,
   type ManagerSettings,
@@ -39,6 +42,8 @@ export function ManagerPanel({ projects, onDispatched }: ManagerPanelProps) {
   const [draft, setDraft] = useState('')
   const [loading, setLoading] = useState(true)
   const [sending, setSending] = useState(false)
+  const [cancelling, setCancelling] = useState(false)
+  const [streamText, setStreamText] = useState('')
   const [busyProposal, setBusyProposal] = useState<string | null>(null)
   const [loadTick, setLoadTick] = useState(0)
   const [error, setError] = useState<string | null>(null)
@@ -60,13 +65,13 @@ export function ManagerPanel({ projects, onDispatched }: ManagerPanelProps) {
       try {
         const [nextManager, nextMessages, nextProposals] = await Promise.all([
           getManagerSettings(),
-          listManagerMessages(),
+          listManagerMessages(100, projectId || null),
           listProposals('pending'),
         ])
         if (disposed) return
         setManager(nextManager)
         setMessages(nextMessages)
-        setProposals(nextProposals)
+        setProposals(nextProposals.filter((proposal) => !projectId || !proposal.project_id || proposal.project_id === projectId))
         setError(null)
       } catch (cause) {
         if (!disposed) setError(runtimeErrorText(cause))
@@ -76,54 +81,80 @@ export function ManagerPanel({ projects, onDispatched }: ManagerPanelProps) {
     }
     void load()
     return () => { disposed = true }
-  }, [loadTick])
+  }, [loadTick, projectId])
 
   useEffect(() => {
     let disposed = false
     const timer = window.setInterval(() => {
       if (document.visibilityState !== 'visible') return
-      Promise.all([listManagerMessages(), listProposals('pending')])
+      Promise.all([listManagerMessages(100, projectId || null), listProposals('pending')])
         .then(([nextMessages, nextProposals]) => {
           if (disposed) return
           setMessages(nextMessages)
-          setProposals(nextProposals)
+          setProposals(nextProposals.filter((proposal) => !projectId || !proposal.project_id || proposal.project_id === projectId))
         })
         .catch(() => { /* transient bridge hiccup; the explicit actions surface errors */ })
     }, 6000)
     return () => { disposed = true; window.clearInterval(timer) }
-  }, [])
+  }, [projectId])
 
   useEffect(() => {
     const element = messagesRef.current
     if (!element) return
     const frame = window.requestAnimationFrame(() => { element.scrollTop = element.scrollHeight })
     return () => window.cancelAnimationFrame(frame)
-  }, [messages.length, proposals.length, sending])
+  }, [messages.length, proposals.length, sending, streamText])
 
   const projectOptions = useMemo(() => projects.map((project) => ({ id: project.id, name: project.name })), [projects])
   const canSend = Boolean(manager?.ready) && Boolean(projectId) && draft.trim().length > 0 && !sending
 
   async function reloadConversation() {
-    const [nextMessages, nextProposals] = await Promise.all([listManagerMessages(), listProposals('pending')])
+    const [nextMessages, nextProposals] = await Promise.all([listManagerMessages(100, projectId || null), listProposals('pending')])
     setMessages(nextMessages)
-    setProposals(nextProposals)
+    setProposals(nextProposals.filter((proposal) => !projectId || !proposal.project_id || proposal.project_id === projectId))
   }
 
   async function submit() {
     const content = draft.trim()
     if (!content || sending || !manager?.ready) return
     setSending(true)
+    setCancelling(false)
+    setStreamText('')
     setError(null)
     setNotice(null)
     try {
-      await sendManagerMessage({ content, projectId: projectId || null })
+      try {
+        await sendManagerMessageStream(
+          { content, projectId: projectId || null },
+          { onDelta: (text) => setStreamText((current) => current + text) },
+        )
+      } catch (cause) {
+        if (cause instanceof RuntimeClientError && cause.code === 'STREAM_UNSUPPORTED') {
+          await sendManagerMessage({ content, projectId: projectId || null })
+        } else {
+          throw cause
+        }
+      }
       setDraft('')
+      setStreamText('')
       await reloadConversation()
     } catch (cause) {
-      setError(runtimeErrorText(cause))
+      if (cause instanceof RuntimeClientError && cause.code === 'MANAGER_CANCELLED') {
+        setNotice(t('console.manager.cancelled'))
+      } else {
+        setError(runtimeErrorText(cause))
+      }
     } finally {
       setSending(false)
+      setCancelling(false)
+      setStreamText('')
     }
+  }
+
+  async function cancelRequest() {
+    if (!sending || cancelling) return
+    setCancelling(true)
+    try { await cancelManagerMessage() } catch { /* the original request will surface the error */ }
   }
 
   async function dispatch(proposal: Proposal) {
@@ -239,6 +270,12 @@ export function ManagerPanel({ projects, onDispatched }: ManagerPanelProps) {
         ) : (
           <>
             {messages.map((message) => <ManagerBubble key={message.id} message={message} locale={locale} />)}
+            {streamText ? (
+              <div className="manager-message is-streaming" data-role="assistant">
+                <div className="manager-message-head"><span>{t('console.manager.reply')}</span><span>{t('console.manager.streaming')}</span></div>
+                <p>{streamText}</p>
+              </div>
+            ) : null}
             {proposals.length > 0 ? (
               <div className="manager-proposals">
                 <div className="manager-proposals-head">
@@ -321,10 +358,18 @@ export function ManagerPanel({ projects, onDispatched }: ManagerPanelProps) {
         />
         <div className="manager-composer-foot">
           <span id={composerHintId}>Ctrl + Enter</span>
-          <button type="button" className="button primary small" disabled={!canSend} onClick={() => void submit()}>
-            {sending ? <Loader2 className="spin" aria-hidden="true" /> : <Send aria-hidden="true" />}
-            {sending ? t('console.manager.sending') : t('console.manager.send')}
-          </button>
+          <span className="manager-composer-actions">
+            {sending ? (
+              <button type="button" className="button ghost small" disabled={cancelling} onClick={() => void cancelRequest()}>
+                {cancelling ? <Loader2 className="spin" aria-hidden="true" /> : null}
+                {cancelling ? t('console.manager.cancelling') : t('console.manager.cancel')}
+              </button>
+            ) : null}
+            <button type="button" className="button primary small" disabled={!canSend} onClick={() => void submit()}>
+              {sending ? <Loader2 className="spin" aria-hidden="true" /> : <Send aria-hidden="true" />}
+              {sending ? t('console.manager.sending') : t('console.manager.send')}
+            </button>
+          </span>
         </div>
       </div>
     </aside>

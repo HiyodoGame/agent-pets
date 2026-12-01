@@ -9,6 +9,8 @@
   "scripts": {
     "dev": "vite",
     "docs:check": "node scripts/check-docs.mjs",
+    "check:contrast": "node scripts/check-contrast.mjs",
+    "check:cli-contracts": "node scripts/check-cli-contracts.mjs",
     "fetch-node": "node scripts/fetch-node.mjs",
     "release:check": "node scripts/check-release.mjs",
     "build": "vite build",
@@ -19,7 +21,8 @@
     "tauri:build": "tauri build",
     "typecheck": "tsc --noEmit",
     "test": "node --test \"server/**/*.test.mjs\" \"src/**/*.test.ts\"",
-    "test:e2e:opencode": "node scripts/opencode-e2e.mjs"
+    "test:e2e:opencode": "node scripts/opencode-e2e.mjs",
+    "test:e2e": "playwright test"
   },
   "dependencies": {
     "@tauri-apps/api": "2.12.5",
@@ -35,6 +38,7 @@
     "tslib": "^2.9.1"
   },
   "devDependencies": {
+    "@playwright/test": "^1.65.1",
     "@tailwindcss/vite": "^4.3.5",
     "@tauri-apps/cli": "^2.12.4",
     "@types/react": "^19.3.0",

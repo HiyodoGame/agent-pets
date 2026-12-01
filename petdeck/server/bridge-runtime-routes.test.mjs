@@ -34,7 +34,13 @@ function fakeRuntime(overrides = {}) {
     updateManagerSettings: (payload) => { calls.push(['updateManagerSettings', payload]); return { provider: payload.provider }; },
     testManager: async () => { calls.push(['testManager']); return { model: 'test-model' }; },
     listManagerMessages: ({ limit }) => { calls.push(['listManagerMessages', limit]); return [{ id: 'm1' }]; },
-    sendManagerMessage: async ({ content, projectId }) => { calls.push(['sendManagerMessage', content, projectId]); return { message: { id: 'm2' } }; },
+    sendManagerMessage: async ({ content, projectId, onDelta }) => {
+      calls.push(['sendManagerMessage', content, projectId]);
+      onDelta?.('你');
+      onDelta?.('好');
+      return { message: { id: 'm2', content: '你好' } };
+    },
+    cancelManagerMessage: () => { calls.push(['cancelManagerMessage']); return { cancelled: true }; },
     listProposals: (status) => { calls.push(['listProposals', status]); return [{ id: 'p1', status }]; },
     confirmProposal: async (id, options) => { calls.push(['confirmProposal', id, options]); return { tasks: [{ id: 't1' }] }; },
     rejectProposal: (id, options) => { calls.push(['rejectProposal', id, options]); return { id, status: 'rejected' }; },
@@ -285,4 +291,24 @@ test('lifecycle routes: delete task/project and stream a database backup', async
   assert.ok(backupCall);
   await new Promise((resolve) => setTimeout(resolve, 50));
   assert.equal(fs.existsSync(backupCall[1]), false, 'the temporary backup is removed after streaming');
+});
+
+test('manager stream route: forwards deltas and a done event', async (t) => {
+  const { base, runtime } = await withApp(t);
+  const res = await fetch(base + '/api/runtime/manager/messages/stream', json('POST', { content: 'hi', projectId: 'p1' }));
+  assert.equal(res.status, 200);
+  assert.match(res.headers.get('content-type') ?? '', /text\/event-stream/);
+  const text = await res.text();
+  assert.match(text, /event: delta\ndata: \{"text":"你"\}/);
+  assert.match(text, /event: delta\ndata: \{"text":"好"\}/);
+  assert.match(text, /event: done\n/);
+  assert.deepEqual(runtime.calls.find((call) => call[0] === 'sendManagerMessage'), ['sendManagerMessage', 'hi', 'p1']);
+});
+
+test('manager cancel route: calls the runtime and returns the result', async (t) => {
+  const { base, runtime } = await withApp(t);
+  const res = await fetch(base + '/api/runtime/manager/cancel', json('POST', {}));
+  assert.equal(res.status, 200);
+  assert.equal((await res.json()).cancelled, true);
+  assert.deepEqual(runtime.calls.at(-1), ['cancelManagerMessage']);
 });
