@@ -149,6 +149,7 @@ export function createApp({
   // transcript registry. Neither feeds the runtime task board.
   const observeStats = new Map();
   let transcriptIndex = new Map();
+  let managedSessionIds = new Set();
 
   // Re-entrancy guard: a tick that arrives while the previous poll is still
   // observing is skipped (slow adapters must never stack up overlapping walks).
@@ -163,7 +164,12 @@ export function createApp({
       // published: the UI, the event bus and /api/sessions must see the same rows.
       const rows = canonicalizeRows(res.sessions, { resolveRoot: resolveProjectRoot });
       trackObservePoll(observeStats, res.sources, rows, Date.now());
-      transcriptIndex = buildTranscriptIndex(rows);
+      managedSessionIds = new Set(
+        (typeof runtime?.listTasks === 'function' ? runtime.listTasks() : [])
+          .map((task) => task.session_id)
+          .filter(Boolean),
+      );
+      transcriptIndex = buildTranscriptIndex(rows, managedSessionIds);
       const groupingKey = rows.map((r) => `${r.agent}:${r.session}:${r.cwd ?? ''}:${r.temp ? 1 : 0}`).join('|');
       const seenKeys = new Set();
       for (const r of rows) {
@@ -352,7 +358,7 @@ export function createApp({
       const limit = clampLimit(url.searchParams.get('limit'), OBSERVE_LIMIT_DEFAULT, OBSERVE_LIMIT_MAX);
       return json(res, req, 200, {
         ok: true,
-        ...buildObserveSnapshot({ adapters, sessions, sources, stats: observeStats, limit }),
+        ...buildObserveSnapshot({ adapters, sessions, sources, stats: observeStats, limit, managedSessionIds }),
       });
     }
     const transcriptRoute = url.pathname.match(/^\/api\/observe\/sessions\/([^/]+)\/([^/]+)\/transcript$/);
@@ -422,6 +428,42 @@ export function createApp({
         } catch (e) { return runtimeFailure(res, req, e, logger); }
       }
       return json(res, req, 405, { ok: false, error: 'method not allowed' });
+    }
+
+    const projectRoute = url.pathname.match(/^\/api\/runtime\/projects\/([^/]+)$/);
+    if (projectRoute) {
+      if (req.method !== 'DELETE') return json(res, req, 405, { ok: false, error: 'method not allowed' });
+      if (readGuard()) return;
+      if (!runtime) return runtimeUnavailable(res, req);
+      try {
+        let projectId;
+        try { projectId = decodeURIComponent(projectRoute[1]); } catch { return json(res, req, 400, { ok: false, error: 'invalid project id' }); }
+        return json(res, req, 200, { ok: true, ...runtime.deleteProject(projectId) });
+      } catch (e) { return runtimeFailure(res, req, e, logger); }
+    }
+
+    if (url.pathname === '/api/runtime/backup' && req.method === 'GET') {
+      if (readGuard(true)) return;
+      if (!runtime) return runtimeUnavailable(res, req);
+      let backup;
+      try { backup = runtime.createBackup(); }
+      catch (e) { return runtimeFailure(res, req, e, logger); }
+      let stat;
+      try { stat = fs.statSync(backup.path); }
+      catch { return json(res, req, 500, { ok: false, error: 'backup file missing' }); }
+      cors(res, req);
+      res.writeHead(200, {
+        'Content-Type': 'application/vnd.sqlite3',
+        'Content-Length': stat.size,
+        'Content-Disposition': 'attachment; filename="' + backup.name + '"',
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff',
+      });
+      const stream = fs.createReadStream(backup.path);
+      const cleanup = () => { try { fs.rmSync(backup.path, { force: true }); } catch { /* best effort */ } };
+      stream.on('error', () => { cleanup(); try { res.destroy(); } catch { /* ignore */ } });
+      stream.on('close', cleanup);
+      return stream.pipe(res);
     }
 
     if (url.pathname === '/api/runtime/agents') {
@@ -503,7 +545,10 @@ export function createApp({
         try { proposalId = decodeURIComponent(proposalRoute[1]); } catch { return json(res, req, 400, { ok: false, error: 'invalid proposal id' }); }
         const action = proposalRoute[2];
         if (action === 'confirm') {
-          const result = await runtime.confirmProposal(proposalId, { start: payload.start !== false });
+          const result = await runtime.confirmProposal(proposalId, {
+            start: payload.start !== false,
+            allowUnisolated: payload.allowUnisolated === true,
+          });
           return json(res, req, 200, { ok: true, ...result });
         }
         if (action === 'reject') {
@@ -587,8 +632,10 @@ export function createApp({
             projectId: payload.projectId,
             title: payload.title,
             prompt: payload.prompt,
+            acceptance: payload.acceptance,
             agent: payload.agent,
             permissionMode: payload.permissionMode,
+            allowUnisolated: payload.allowUnisolated === true,
             dependsOn: payload.dependsOn,
             priority: payload.priority,
           });
@@ -721,6 +768,11 @@ export function createApp({
         return;
       }
 
+      if (req.method === 'DELETE' && !action) {
+        if (readGuard()) return;
+        try { return json(res, req, 200, { ok: true, ...(await runtime.deleteTask(taskId, { discard: url.searchParams.get('discard') === '1' })) }); }
+        catch (e) { return runtimeFailure(res, req, e, logger); }
+      }
       if (req.method === 'GET' && !action) {
         if (readGuard()) return;
         try { return json(res, req, 200, { ok: true, ...runtime.getTaskDetail(taskId) }); }
@@ -770,8 +822,8 @@ export function createApp({
         const payload = await readJsonWrite(req, res);
         if (payload === JSON_WRITE_ERROR) return;
         try {
-          if (action === 'start') return json(res, req, 202, { ok: true, run: await runtime.startTask(taskId, { permissionMode: payload.permissionMode ?? null }) });
-          if (action === 'resume') return json(res, req, 202, { ok: true, run: await runtime.resumeTask(taskId, { prompt: payload.prompt ?? null, permissionMode: payload.permissionMode ?? null }) });
+          if (action === 'start') return json(res, req, 202, { ok: true, run: await runtime.startTask(taskId, { permissionMode: payload.permissionMode ?? null, allowUnisolated: payload.allowUnisolated === true }) });
+          if (action === 'resume') return json(res, req, 202, { ok: true, run: await runtime.resumeTask(taskId, { prompt: payload.prompt ?? null, permissionMode: payload.permissionMode ?? null, allowUnisolated: payload.allowUnisolated === true }) });
           if (action === 'pause') return json(res, req, 200, { ok: true, ...(await runtime.pauseTask(taskId)) });
           if (action === 'continue') return json(res, req, 200, { ok: true, ...(await runtime.resumePausedTask(taskId)) });
           return json(res, req, 200, { ok: true, ...(await runtime.stopTask(taskId)) });

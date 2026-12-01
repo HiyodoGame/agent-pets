@@ -1,9 +1,11 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react'
-import { Loader2, X } from 'lucide-react'
+import { FolderOpen, Loader2, X } from 'lucide-react'
 import { registerProject, type Project } from '../../adapters/runtime-client.ts'
 import { t } from '../../i18n/index.ts'
 import { runtimeErrorText } from './runtime-error.ts'
 import { useFocusTrap } from './focus-trap.ts'
+import { pickProjectFolder } from '../../desktop/folder-picker.ts'
+import { isTauri } from '../../desktop/window.ts'
 
 export function AddProjectDialog({ onClose, onRegistered }: {
   onClose: () => void
@@ -12,6 +14,7 @@ export function AddProjectDialog({ onClose, onRegistered }: {
   const [path, setPath] = useState('')
   const [name, setName] = useState('')
   const [busy, setBusy] = useState(false)
+  const [picking, setPicking] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const pathRef = useRef<HTMLInputElement>(null)
   const dialogRef = useRef<HTMLDivElement>(null)
@@ -23,6 +26,20 @@ export function AddProjectDialog({ onClose, onRegistered }: {
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
   }, [onClose, busy])
+
+  async function pickFolder() {
+    if (picking) return
+    setPicking(true)
+    setError(null)
+    try {
+      const selected = await pickProjectFolder()
+      if (selected) setPath(selected)
+    } catch {
+      setError(t('console.addProject.pickFolderFailed'))
+    } finally {
+      setPicking(false)
+    }
+  }
 
   async function submit(event: FormEvent) {
     event.preventDefault()
@@ -53,7 +70,15 @@ export function AddProjectDialog({ onClose, onRegistered }: {
         <form className="console-form" onSubmit={submit}>
           <label className="field">
             <span>{t('console.field.projectPath')}</span>
-            <input ref={pathRef} value={path} onChange={(event) => setPath(event.target.value)} placeholder={t('console.field.projectPathPlaceholder')} spellCheck={false} />
+            <span className="path-picker-row">
+              <input ref={pathRef} value={path} onChange={(event) => setPath(event.target.value)} placeholder={t('console.field.projectPathPlaceholder')} spellCheck={false} />
+              {isTauri() ? (
+                <button type="button" className="button ghost" disabled={picking || busy} onClick={() => void pickFolder()}>
+                  {picking ? <Loader2 className="spin" aria-hidden="true" /> : <FolderOpen aria-hidden="true" />}
+                  {t('console.addProject.pickFolder')}
+                </button>
+              ) : null}
+            </span>
           </label>
           <label className="field">
             <span>{t('console.field.projectName')}</span>

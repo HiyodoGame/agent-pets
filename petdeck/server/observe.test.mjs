@@ -105,7 +105,7 @@ test('parseTranscriptLines: limit keeps the newest entries', () => {
   assert.deepEqual(out.map((x) => x.text), ['m5', 'm6', 'm7']);
 });
 
-test('buildObserveSnapshot: observe-only rows only, newest first, project fallback, agents health', () => {
+test('buildObserveSnapshot: external rows except managed sessions, newest first, project fallback, agents health', () => {
   const adapters = [
     { id: 'opencode', name: 'opencode' },
     { id: 'cursor', name: 'Cursor' },
@@ -120,7 +120,8 @@ test('buildObserveSnapshot: observe-only rows only, newest first, project fallba
     { agent: 'cursor', session: 's2', title: 'B', status: 'done', projectName: 'proj', updatedAt: 200, path: 'C:\\t\\b.jsonl' },
     { agent: 'cursor', session: 's3', title: 'A', status: 'stuck', cwd: 'C:\\p\\y', updatedAt: 300, path: 'C:\\t\\a.jsonl' },
   ];
-  const snap = buildObserveSnapshot({ adapters, sessions, sources, stats, limit: 2, now: 123 });
+  // The runtime-owned session is the only one excluded; external opencode sessions stay visible.
+  const snap = buildObserveSnapshot({ adapters, sessions, sources, stats, limit: 2, managedSessionIds: new Set(['s1']), now: 123 });
   assert.equal(snap.generatedAt, 123);
   assert.equal(snap.sessions.length, 2);
   assert.deepEqual(snap.sessions.map((s) => s.session), ['s3', 's2'], 'newest updatedAt first');
@@ -128,7 +129,7 @@ test('buildObserveSnapshot: observe-only rows only, newest first, project fallba
   assert.equal(snap.sessions[0].project, 'y');
   assert.equal(snap.sessions[1].project, 'proj');
   assert.equal(snap.sessions[1].agentName, 'Cursor');
-  assert.equal(snap.sessions.some((s) => s.agent === 'opencode'), false);
+  assert.equal(snap.sessions.some((s) => s.agent === 'opencode'), false, 'managed runtime session is excluded');
   const cursor = snap.agents.find((a) => a.id === 'cursor');
   assert.equal(cursor.tier, 'observe-only');
   assert.equal(cursor.okCount, 3);
@@ -141,7 +142,7 @@ test('buildObserveSnapshot: observe-only rows only, newest first, project fallba
   assert.equal(snap.agents.some((a) => a.id === 'opencode'), false);
 });
 
-test('buildObserveSnapshot: remote claude/codex rows stay visible and Remote health counts them', () => {
+test('buildObserveSnapshot: external claude/codex rows stay visible unless owned by a runtime task', () => {
   const sessions = [
     { agent: 'claude', source: 'ssh-probe', session: 'remote-c', host: 'build', status: 'running', updatedAt: 300 },
     { agent: 'codex', source: 'ssh-probe', session: 'remote-x', host: 'builder', status: 'done', updatedAt: 200 },
@@ -153,8 +154,13 @@ test('buildObserveSnapshot: remote claude/codex rows stay visible and Remote hea
     adapters: [{ id: 'claude', name: 'Claude Code' }, { id: 'codex', name: 'Codex' }, { id: 'remote', name: 'Remote SSH' }],
     sessions, sources: { remote: { ok: true, lastSeen: 500 } }, stats,
   });
-  assert.deepEqual(snap.sessions.map((row) => row.session), ['remote-c', 'remote-x']);
-  assert.equal(snap.sessions[0].host, 'build');
+  assert.deepEqual(snap.sessions.map((row) => row.session), ['local-c', 'remote-c', 'remote-x']);
+  assert.equal(snap.sessions[1].host, 'build');
+  const managed = buildObserveSnapshot({
+    adapters: [{ id: 'claude', name: 'Claude Code' }, { id: 'codex', name: 'Codex' }, { id: 'remote', name: 'Remote SSH' }],
+    sessions, sources: { remote: { ok: true, lastSeen: 500 } }, stats, managedSessionIds: new Set(['local-c']),
+  });
+  assert.deepEqual(managed.sessions.map((row) => row.session), ['remote-c', 'remote-x']);
   const remote = snap.agents.find((agent) => agent.id === 'remote');
   assert.equal(remote.rowCount, 2);
   assert.equal(remote.lastWriteAt, 300);
@@ -193,7 +199,11 @@ test('buildTranscriptIndex + readTranscript: reads only registered paths, no fs 
     { agent: 'cursor', session: 's1', path: file, source: 'cursor-transcript-jsonl', updatedAt: 5 },
     { agent: 'opencode', session: 's2', path: file, source: 'x', updatedAt: 6 },
   ]);
-  assert.equal(index.size, 1);
+  assert.equal(index.size, 2);
+  assert.equal(buildTranscriptIndex([
+    { agent: 'cursor', session: 's1', path: file, source: 'cursor-transcript-jsonl', updatedAt: 5 },
+    { agent: 'opencode', session: 's2', path: file, source: 'x', updatedAt: 6 },
+  ], new Set(['s2'])).size, 1);
   const entry = index.get('cursor:s1');
   const result = readTranscript(entry, { limit: 10 });
   assert.deepEqual(result.lines, [{ role: 'user', text: '你好' }, { role: 'assistant', text: '世界' }]);

@@ -22,6 +22,9 @@ const DEFAULT_PERMISSION_MODE = 'default';
 const MAX_TEXT = 8000;
 const MAX_TOOL_RESULT = 8000;
 
+// `opencode run --auto` approves tools without asking; the only mode is automatic.
+export const permissionSemantics = { default: 'autoAll' };
+
 export const capabilities = {
   host: true,
   stream: true,
@@ -29,6 +32,7 @@ export const capabilities = {
   suspend: true,
   decisions: true,
   permissionModes: PERMISSION_MODES,
+  permissionModeSemantics: permissionSemantics,
 };
 
 function clip(value, max = MAX_TEXT) {
@@ -150,5 +154,5 @@ export function normalizePermissionMode() {
 }
 
 export default {
-  id, name, form, command, capabilities, buildArgs, parseLine, createParser, normalizePermissionMode, PERMISSION_MODES,
+  id, name, form, command, capabilities, buildArgs, parseLine, createParser, normalizePermissionMode, PERMISSION_MODES, permissionSemantics,
 };

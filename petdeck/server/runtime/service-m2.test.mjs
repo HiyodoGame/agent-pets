@@ -207,7 +207,7 @@ test('decisions: a question becomes a pending card and the answer resumes with t
   assert.equal(service.getTaskDetail(task.id).decisions[0].status, 'answered');
 });
 
-test('decisions: an expired decision rejects late answers without launching a run', async (t) => {
+test('decisions: an expired decision stays answerable and does not become reviewable by timeout', async (t) => {
   const auto = autoSupervisor({ decisionFirstRun: true });
   const { service, calls } = makeService(t, { supervisor: auto });
   const { project } = await service.registerProject({ projectPath: tempDir('m2-expired-decision') });
@@ -219,13 +219,15 @@ test('decisions: an expired decision rejects late answers without launching a ru
   const decision = service.listDecisions()[0];
   service.db.updateDecision(decision.id, { expires_at: Date.now() - 1 });
 
-  await assert.rejects(
-    () => service.answerDecision(decision.id, { optionIndex: 0 }),
-    (error) => error.code === 'DECISION_EXPIRED' && error.status === 409,
-  );
-  assert.equal(service.db.getDecision(decision.id).status, 'expired');
-  assert.equal(service.getTaskDetail(task.id).task.status, 'review');
-  assert.equal(calls.length, 1, 'late answer must not start another Agent run');
+  const open = service.listDecisions();
+  assert.equal(open[0].status, 'expired');
+  assert.equal(service.getTaskDetail(task.id).task.status, 'waiting', 'timeout must not turn a decision into review');
+  const answered = await service.answerDecision(decision.id, { optionIndex: 0 });
+  assert.equal(answered.decision.answer, '直接发布');
+  assert.equal(service.db.getDecision(decision.id).status, 'answered');
+  assert.equal(calls.length, 2, 'answering an expired card continues the same session');
+  await waitFor(() => service.activeCount === 0, 3000, 'second run exits');
+  await waitFor(() => service.getTaskDetail(task.id).task.status === 'review', 3000, 'second run review');
 });
 
 test('pause/resume: suspend and resume the live process', async (t) => {

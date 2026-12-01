@@ -19,6 +19,7 @@ import { track, EVENT } from '../../telemetry'
 import { fmtCount } from '../shared/ui-logic'
 import { listenForPanelNavigation } from '../../desktop/window'
 import { getDemoPreference, setDemoPreference } from '../../desktop/demo-preference.ts'
+import { setRuntimeDemo } from '../../adapters/demo-mode.ts'
 import { useGrowth } from '../shared/pet/use-growth.ts'
 import { useRuntimeOverview } from '../console/runtime-hooks.ts'
 import { t, useLocale } from '../../i18n/index.ts'
@@ -53,7 +54,7 @@ function Shell({ appearance, onToggleAppearance, demo, onToggleDemo }: {
   const { locale } = useLocale()
   const { progress: growth } = useGrowth()
   const { connState, savedAt, reconnect } = usePetData()
-  const { tasks } = useRuntimeOverview(4000, !demo)
+  const { tasks } = useRuntimeOverview(4000, true)
   const modeRef = useRef(!demo)
   useEffect(() => { track('shell', EVENT.appSessionStart, { mode: modeRef.current ? 'live' : 'mock' }) }, [])
   useEffect(() => {
@@ -146,7 +147,7 @@ function Shell({ appearance, onToggleAppearance, demo, onToggleDemo }: {
 
         <main id="main-content" className="app-content">
           <Suspense fallback={<div className="app-loading" role="status"><span /><span /><span /><p>{t('common.loading')}</p></div>}>
-            <ThemedRoutes appearance={appearance} />
+            <ThemedRoutes key={demo ? 'demo' : 'live'} appearance={appearance} />
           </Suspense>
         </main>
       </div>
@@ -157,6 +158,7 @@ function Shell({ appearance, onToggleAppearance, demo, onToggleDemo }: {
 export function AppShell() {
   const [appearance, setAppearance] = useState<Appearance>(initialAppearance)
   const [demo, setDemo] = useState(getDemoPreference)
+  setRuntimeDemo(demo)
   useEffect(() => {
     window.localStorage.setItem('petdeck.appearance', appearance)
   }, [appearance])

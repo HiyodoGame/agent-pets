@@ -22,6 +22,8 @@ import { InterruptBanner } from './interrupt-banner.tsx'
 import { ObservedSessionsPanel } from './observed-sessions.tsx'
 import { NewTaskDialog } from './new-task-dialog.tsx'
 import { AddProjectDialog } from './add-project-dialog.tsx'
+import { SetupChecklist } from './setup-checklist.tsx'
+import { withUnisolatedConsent } from './unisolated.ts'
 
 type TodayAction = 'start' | 'stop' | 'resume' | 'pause' | 'continue'
 
@@ -83,9 +85,9 @@ export function TodayPage() {
     setBusy(task.id)
     setActionError(null)
     try {
-      if (kind === 'start') await startTask(task.id)
+      if (kind === 'start') await withUnisolatedConsent((allow) => startTask(task.id, { allowUnisolated: allow }), t('console.task.unisolatedConfirm'))
       else if (kind === 'stop') await stopTask(task.id)
-      else if (kind === 'resume') await resumeTask(task.id)
+      else if (kind === 'resume') await withUnisolatedConsent((allow) => resumeTask(task.id, { allowUnisolated: allow }), t('console.task.unisolatedConfirm'))
       else if (kind === 'pause') await pauseTask(task.id)
       else await continueTask(task.id)
       refreshAll()
@@ -155,6 +157,8 @@ export function TodayPage() {
           <button type="button" className="button primary" onClick={() => setNewTaskOpen(true)}><Plus aria-hidden="true" />{t('console.newTask.title')}</button>
         </div>
       </header>
+
+      <SetupChecklist projects={projects} onAddProject={() => setAddProjectOpen(true)} />
 
       {banner.length > 0 ? (
         <section className="today-decisions" aria-label={t('console.today.decisionTitle')}>

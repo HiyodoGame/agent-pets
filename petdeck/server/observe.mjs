@@ -161,17 +161,13 @@ export function readTranscript(entry, { limit = TRANSCRIPT_LIMIT_DEFAULT, maxCha
   return { ...base, lines };
 }
 
-function isConsoleObservation(row) {
-  // Remote probes report the real agent (claude/codex), but the SSH adapter itself is
-  // observe-only. Filtering by agent tier alone incorrectly hid those read-only rows.
-  return isObserveOnly(row?.agent) || row?.source === 'ssh-probe';
-}
-
-/** Build the addressable transcript registry from the rows of one poll. */
-export function buildTranscriptIndex(rows) {
+/** Build the addressable transcript registry from the rows of one poll.
+ *  Sessions already owned by a runtime task are skipped: they belong to the task
+ *  page, not the read-only observation surface. */
+export function buildTranscriptIndex(rows, managedSessionIds = new Set()) {
   const index = new Map();
   for (const row of rows) {
-    if (!row || !row.path || row.source === 'ssh-probe' || !isConsoleObservation(row)) continue;
+    if (!row || !row.path || row.source === 'ssh-probe' || managedSessionIds.has(row.session)) continue;
     index.set(`${row.agent}:${row.session}`, {
       agent: row.agent,
       session: row.session,
@@ -208,15 +204,17 @@ export function trackObservePoll(stats, sources, rows, now = Date.now()) {
   return stats;
 }
 
-/** Public snapshot: observe-only rows sorted by recent activity, plus one health row
- *  per observe-only adapter (including adapters with no sessions at all). */
+/** Public snapshot: every session not owned by a runtime task, sorted by recent
+ *  activity, plus one health row per observe-only adapter. External Claude/Codex
+ *  sessions must remain visible here: hiding them made the console claim nothing
+ *  was running while the desktop pet counted them. */
 export function buildObserveSnapshot({
   adapters = [], sessions = [], sources = {}, stats = new Map(),
-  limit = OBSERVE_LIMIT_DEFAULT, now = Date.now(),
+  limit = OBSERVE_LIMIT_DEFAULT, managedSessionIds = new Set(), now = Date.now(),
 } = {}) {
   const nameOf = new Map(adapters.map((adapter) => [adapter.id, adapter.name ?? adapter.id]));
   const rows = sessions
-    .filter((row) => row && isConsoleObservation(row))
+    .filter((row) => row && !managedSessionIds.has(row.session))
     .map((row) => ({
       agent: row.agent,
       agentName: nameOf.get(row.agent) ?? row.agent,

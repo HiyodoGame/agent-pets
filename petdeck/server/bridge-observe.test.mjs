@@ -37,8 +37,8 @@ function observeAdapters(transcriptFile) {
   ];
 }
 
-async function withApp(t, adapters) {
-  const app = createApp({ adapters, security: { token: 'sekret' }, runtime: fakeRuntime(), probe: fakeProbe(), logger: silent });
+async function withApp(t, adapters, runtime = fakeRuntime()) {
+  const app = createApp({ adapters, security: { token: 'sekret' }, runtime, probe: fakeProbe(), logger: silent });
   await app.poll();
   app.listen(0, '127.0.0.1');
   await once(app, 'listening');
@@ -67,8 +67,9 @@ test('observe sessions: observe-only rows with mapped state, project and adapter
   assert.equal(body.ok, true);
   assert.equal(body.limit, 20);
   assert.equal(typeof body.generatedAt, 'number');
-  assert.equal(body.sessions.length, 1, 'full-tier sessions must not leak into the observe surface');
-  const session = body.sessions[0];
+  assert.equal(body.sessions.length, 2, 'external runtime-tier sessions are visible; only managed sessions are excluded');
+  const session = body.sessions.find((item) => item.agent === 'cursor');
+  assert.ok(session);
   assert.equal(session.agent, 'cursor');
   assert.equal(session.agentName, 'Cursor');
   assert.equal(session.session, 's1');
@@ -92,7 +93,7 @@ test('observe sessions: observe-only rows with mapped state, project and adapter
   assert.equal(dsh.lastError.code, 'EACCES');
   assert.match(dsh.lastError.message, /permission denied/);
   assert.equal(body.agents.some((a) => a.id === 'claude'), false, 'full adapters are not observe sources');
-  assert.equal(JSON.stringify(body).includes('full-session'), false);
+  assert.equal(JSON.stringify(body).includes('full-session'), true, 'external full-tier sessions are visible in the console');
 });
 
 test('observe sessions: token is required and limit is clamped', async (t) => {
@@ -136,6 +137,17 @@ test('observed sessions never appear in runtime tasks (board/accept/merge/report
   const tasks = await (await fetch(base + '/api/runtime/tasks', { headers: AUTH })).json();
   assert.deepEqual(tasks.tasks, [], 'runtime tasks come from the DB only');
   const observed = await (await fetch(base + '/api/observe/sessions', { headers: AUTH })).json();
-  assert.equal(observed.sessions.length, 1);
+  assert.equal(observed.sessions.length, 2);
   assert.equal(JSON.stringify(tasks).includes('s1'), false);
+  assert.equal(JSON.stringify(tasks).includes('full-session'), false);
+});
+
+test('observe sessions: a session owned by a runtime task is excluded', async (t) => {
+  const { dir, file } = makeTranscript();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const runtime = fakeRuntime();
+  runtime.listTasks = () => [{ session_id: 'full-session' }];
+  const { base } = await withApp(t, observeAdapters(file), runtime);
+  const body = await (await fetch(base + '/api/observe/sessions', { headers: AUTH })).json();
+  assert.deepEqual(body.sessions.map((session) => session.session), ['s1']);
 });

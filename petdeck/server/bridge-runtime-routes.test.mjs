@@ -3,6 +3,9 @@
 // the service-level and lifecycle tests do not touch.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { once } from 'node:events';
 import { createApp } from './bridge.mjs';
 import { RuntimeError } from './runtime/service.mjs';
@@ -42,6 +45,15 @@ function fakeRuntime(overrides = {}) {
     listDecisions: () => [{ id: 'd1' }],
     answerDecision: async (id, payload) => { calls.push(['answerDecision', id, payload]); return { accepted: true }; },
     mergePreviewForTask: async (taskId) => { calls.push(['mergePreviewForTask', taskId]); return { taskId, ready: true }; },
+    deleteTask: async (taskId, options) => { calls.push(['deleteTask', taskId, options]); return { ok: true, taskId }; },
+    deleteProject: (projectId) => { calls.push(['deleteProject', projectId]); return { ok: true, projectId }; },
+    createBackup: () => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'petdeck-bridge-backup-'));
+      const file = path.join(dir, 'backup.sqlite');
+      fs.writeFileSync(file, 'SQLite format 3\u0000demo');
+      calls.push(['createBackup', file]);
+      return { path: file, name: 'backup.sqlite', bytes: fs.statSync(file).size };
+    },
     ...overrides,
   };
 }
@@ -78,6 +90,7 @@ test('runtime routes: every read endpoint requires the token', async (t) => {
     '/api/runtime/reports',
     '/api/runtime/reports/r1',
     '/api/runtime/decisions',
+    '/api/runtime/backup',
     '/api/runtime/tasks/t1/merge-preview',
   ];
   for (const path of reads) {
@@ -184,7 +197,7 @@ test('proposals: status filter, confirm/reject/update and malformed ids', async 
   const confirm = await fetch(base + '/api/runtime/proposals/p1/confirm', json('POST', { start: false }));
   assert.equal(confirm.status, 200);
   assert.equal((await confirm.json()).tasks[0].id, 't1');
-  assert.deepEqual(runtime.calls.at(-1), ['confirmProposal', 'p1', { start: false }]);
+  assert.deepEqual(runtime.calls.at(-1), ['confirmProposal', 'p1', { start: false, allowUnisolated: false }]);
 
   const reject = await fetch(base + '/api/runtime/proposals/p1/reject', json('POST', { reason: 'not now' }));
   assert.equal(reject.status, 200);
@@ -249,4 +262,27 @@ test('merge preview: guarded GET reaches the runtime, other methods do not', asy
   assert.equal(body.preview.taskId, 't1');
   assert.deepEqual(runtime.calls.at(-1), ['mergePreviewForTask', 't1']);
   assert.equal((await fetch(base + '/api/runtime/tasks/t1/merge-preview', { method: 'POST', headers: AUTH })).status, 405);
+});
+
+test('lifecycle routes: delete task/project and stream a database backup', async (t) => {
+  const { base, runtime } = await withApp(t);
+  const removedTask = await fetch(base + '/api/runtime/tasks/t1?discard=1', { method: 'DELETE', headers: AUTH });
+  assert.equal(removedTask.status, 200);
+  assert.deepEqual((await removedTask.json()).taskId, 't1');
+  assert.deepEqual(runtime.calls.at(-1), ['deleteTask', 't1', { discard: true }]);
+
+  const removedProject = await fetch(base + '/api/runtime/projects/p1', { method: 'DELETE', headers: AUTH });
+  assert.equal(removedProject.status, 200);
+  assert.deepEqual((await removedProject.json()).projectId, 'p1');
+  assert.deepEqual(runtime.calls.at(-1), ['deleteProject', 'p1']);
+
+  const backup = await fetch(base + '/api/runtime/backup', { headers: AUTH });
+  assert.equal(backup.status, 200);
+  assert.match(backup.headers.get('content-type') ?? '', /sqlite/);
+  const bytes = Buffer.from(await backup.arrayBuffer());
+  assert.equal(bytes.subarray(0, 15).toString('utf8'), 'SQLite format 3');
+  const backupCall = runtime.calls.find((call) => call[0] === 'createBackup');
+  assert.ok(backupCall);
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.equal(fs.existsSync(backupCall[1]), false, 'the temporary backup is removed after streaming');
 });

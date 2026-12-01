@@ -118,6 +118,9 @@ export function normalizePermissionMode() {
   return DEFAULT_PERMISSION_MODE;
 }
 
+// Kimi prompt mode auto-approves routine tools; there is no "ask each time" mode.
+export const permissionSemantics = { default: 'autoAll' };
+
 export const capabilities = {
   host: true,
   stream: true,
@@ -125,6 +128,7 @@ export const capabilities = {
   suspend: true,
   decisions: true,
   permissionModes: PERMISSION_MODES,
+  permissionModeSemantics: permissionSemantics,
 };
 
-export default { id, name, form, command, buildArgs, parseLine, normalizePermissionMode, PERMISSION_MODES, capabilities };
+export default { id, name, form, command, buildArgs, parseLine, normalizePermissionMode, PERMISSION_MODES, capabilities, permissionSemantics };

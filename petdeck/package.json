@@ -22,8 +22,9 @@
     "test:e2e:opencode": "node scripts/opencode-e2e.mjs"
   },
   "dependencies": {
-    "@tauri-apps/api": "^2.12.4",
+    "@tauri-apps/api": "2.12.5",
     "@tauri-apps/plugin-autostart": "^2.7.0",
+    "@tauri-apps/plugin-dialog": "2.8.4",
     "@tauri-apps/plugin-notification": "^2.8.1",
     "@tauri-apps/plugin-window-state": "^2.5.0",
     "lucide-react": "^1.72.0",

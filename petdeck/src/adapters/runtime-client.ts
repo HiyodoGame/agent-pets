@@ -2,10 +2,12 @@
 // (server/bridge.mjs -> /api/runtime/*). The runtime is the new source of truth:
 // projects, tasks, runs and the durable per-task event stream.
 import { bridgeConfigSnapshot } from './bridge-client.ts'
+import { runtimeDemo } from './demo-mode.ts'
+import { demoRequest } from './demo-runtime.ts'
 
 export type TaskStatus = 'ready' | 'queued' | 'running' | 'waiting' | 'paused' | 'review' | 'pending_merge' | 'merged' | 'completed' | 'failed' | 'stopped'
 export type ProjectKind = 'git' | 'dir'
-export type DecisionStatus = 'pending' | 'answered' | 'expired'
+export type DecisionStatus = 'pending' | 'answered' | 'expired' | 'cancelled'
 
 export interface Project {
   id: string
@@ -39,12 +41,14 @@ export interface Task {
   project_id: string
   title: string
   prompt: string
+  acceptance?: string | null
   agent: string
   status: TaskStatus
   worktree_path: string | null
   branch: string | null
   session_id: string | null
   permission_mode: string
+  allow_unisolated?: number | boolean
   depends_on: string[]
   priority: number
   created_at: number
@@ -130,6 +134,8 @@ export interface AcceptResult {
   merge_token_expires: number | null
 }
 
+export type PermissionModeSemantic = 'ask' | 'autoEdits' | 'autoAll' | 'bypass' | 'plan'
+
 export interface AgentCapabilities {
   host: boolean
   stream: boolean
@@ -137,6 +143,7 @@ export interface AgentCapabilities {
   suspend: boolean
   decisions: boolean
   permissionModes: string[]
+  permissionModeSemantics?: Record<string, PermissionModeSemantic>
 }
 
 export interface AgentInfo {
@@ -325,6 +332,7 @@ function headers(): Record<string, string> {
 }
 
 async function request<T>(path: string, init: RequestInit = {}, timeoutMs = TIMEOUT_MS): Promise<T> {
+  if (runtimeDemo()) return demoRequest<T>(path, init)
   const { url } = bridgeConfigSnapshot()
   let response: Response
   try {
@@ -373,8 +381,10 @@ export interface CreateTaskInput {
   projectId: string
   title: string
   prompt: string
+  acceptance?: string
   agent?: string
   permissionMode?: string
+  allowUnisolated?: boolean
   dependsOn?: string[]
   priority?: number
 }
@@ -384,8 +394,10 @@ export async function createTask(input: CreateTaskInput): Promise<Task> {
     projectId: input.projectId,
     title: input.title,
     prompt: input.prompt,
+    acceptance: input.acceptance,
     agent: input.agent,
     permissionMode: input.permissionMode,
+    allowUnisolated: input.allowUnisolated,
     dependsOn: input.dependsOn,
     priority: input.priority,
   }))
@@ -405,8 +417,8 @@ export async function listEvents(
   return body.events
 }
 
-export async function startTask(taskId: string): Promise<StartResult> {
-  const body = await request<{ ok: true; run: StartResult }>('/api/runtime/tasks/' + encodeURIComponent(taskId) + '/start', jsonInit('POST', {}))
+export async function startTask(taskId: string, options: { allowUnisolated?: boolean } = {}): Promise<StartResult> {
+  const body = await request<{ ok: true; run: StartResult }>('/api/runtime/tasks/' + encodeURIComponent(taskId) + '/start', jsonInit('POST', { allowUnisolated: options.allowUnisolated === true }))
   return body.run
 }
 
@@ -414,8 +426,8 @@ export async function stopTask(taskId: string): Promise<TaskDetail> {
   return request<TaskDetail>('/api/runtime/tasks/' + encodeURIComponent(taskId) + '/stop', jsonInit('POST', {}))
 }
 
-export async function resumeTask(taskId: string): Promise<StartResult> {
-  const body = await request<{ ok: true; run: StartResult }>('/api/runtime/tasks/' + encodeURIComponent(taskId) + '/resume', jsonInit('POST', {}))
+export async function resumeTask(taskId: string, options: { allowUnisolated?: boolean } = {}): Promise<StartResult> {
+  const body = await request<{ ok: true; run: StartResult }>('/api/runtime/tasks/' + encodeURIComponent(taskId) + '/resume', jsonInit('POST', { allowUnisolated: options.allowUnisolated === true }))
   return body.run
 }
 
@@ -481,6 +493,28 @@ export async function abandonMerge(taskId: string): Promise<TaskDetail> {
  *  without it the runtime refuses to delete a branch that still owns commits. */
 export async function cleanupTask(taskId: string, { discard = false }: { discard?: boolean } = {}): Promise<TaskDetail> {
   return request<TaskDetail>('/api/runtime/tasks/' + encodeURIComponent(taskId) + '/cleanup', jsonInit('POST', discard ? { discard: true } : {}))
+}
+
+export async function deleteTask(taskId: string, { discard = false }: { discard?: boolean } = {}): Promise<void> {
+  await request<{ ok: true }>('/api/runtime/tasks/' + encodeURIComponent(taskId) + (discard ? '?discard=1' : ''), { method: 'DELETE', headers: headers() })
+}
+
+export async function deleteProject(projectId: string): Promise<void> {
+  await request<{ ok: true }>('/api/runtime/projects/' + encodeURIComponent(projectId), { method: 'DELETE', headers: headers() })
+}
+
+export async function backupDatabase(): Promise<Blob> {
+  if (runtimeDemo()) return new Blob(['demo backup'], { type: 'application/vnd.sqlite3' })
+  const { url } = bridgeConfigSnapshot()
+  let response: Response
+  try {
+    response = await fetch(url + '/api/runtime/backup', { headers: headers(), signal: AbortSignal.timeout(60_000) })
+  } catch (error) {
+    const aborted = error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError')
+    throw new RuntimeClientError(aborted ? 'timeout' : 'network error', 0, aborted ? 'TIMEOUT' : 'NETWORK')
+  }
+  if (!response.ok) throw new RuntimeClientError('backup failed', response.status, 'BACKUP_FAILED')
+  return response.blob()
 }
 
 export async function getMergePreview(taskId: string): Promise<MergePreview> {
@@ -552,8 +586,11 @@ export async function rejectProposal(proposalId: string, reason = ''): Promise<P
   return body.proposal
 }
 
-export async function confirmProposal(proposalId: string, start = true): Promise<ConfirmProposalResult> {
-  const body = await request<{ ok: true } & ConfirmProposalResult>('/api/runtime/proposals/' + encodeURIComponent(proposalId) + '/confirm', jsonInit('POST', { start }), 120_000)
+export async function confirmProposal(proposalId: string, start = true, options: { allowUnisolated?: boolean } = {}): Promise<ConfirmProposalResult> {
+  const body = await request<{ ok: true } & ConfirmProposalResult>('/api/runtime/proposals/' + encodeURIComponent(proposalId) + '/confirm', jsonInit('POST', {
+    start,
+    allowUnisolated: options.allowUnisolated === true,
+  }), 120_000)
   const { ok: _ok, ...result } = body
   return result
 }
@@ -589,6 +626,10 @@ export interface TaskSubscriptionHooks {
 /** Subscribe to one task's live events. EventSource cannot carry headers, so the
  *  loopback token travels as a query parameter (bridge readGuard accepts it). */
 export function subscribeTask(taskId: string, after: number, hooks: TaskSubscriptionHooks = {}): () => void {
+  if (runtimeDemo()) {
+    hooks.onOpen?.()
+    return () => {}
+  }
   const { url, token } = bridgeConfigSnapshot()
   const query = '?after=' + after + (token ? '&token=' + encodeURIComponent(token) : '')
   const source = new EventSource(url + '/api/runtime/tasks/' + encodeURIComponent(taskId) + '/stream' + query)

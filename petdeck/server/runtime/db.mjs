@@ -7,7 +7,7 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 
-export const SCHEMA_VERSION = 4;
+export const SCHEMA_VERSION = 5;
 
 export function resolveDataDir(env = process.env) {
   if (env.PETDECK_DATA_DIR) return path.resolve(env.PETDECK_DATA_DIR);
@@ -26,8 +26,8 @@ export function resolveWorktreesDir(env = process.env) {
 }
 
 const TASK_FIELDS = new Set([
-  'title', 'prompt', 'agent', 'status', 'worktree_path', 'branch', 'session_id', 'permission_mode',
-  'depends_on', 'priority', 'queued_prompt', 'queued_resume',
+  'title', 'prompt', 'acceptance', 'agent', 'status', 'worktree_path', 'branch', 'session_id', 'permission_mode',
+  'allow_unisolated', 'depends_on', 'priority', 'queued_prompt', 'queued_resume',
   'summary', 'last_feedback', 'reviewed_at', 'merged_at', 'merge_token', 'merge_token_expires',
   'reject_count', 'updated_at',
 ]);
@@ -122,12 +122,14 @@ function migrate(db) {
       project_id TEXT NOT NULL REFERENCES projects(id),
       title TEXT NOT NULL,
       prompt TEXT NOT NULL,
+      acceptance TEXT,
       agent TEXT NOT NULL,
       status TEXT NOT NULL,
       worktree_path TEXT,
       branch TEXT,
       session_id TEXT,
       permission_mode TEXT NOT NULL DEFAULT 'acceptEdits',
+      allow_unisolated INTEGER NOT NULL DEFAULT 0,
       depends_on TEXT NOT NULL DEFAULT '[]',
       priority INTEGER NOT NULL DEFAULT 0,
       queued_prompt TEXT,
@@ -180,6 +182,10 @@ function migrate(db) {
   if (!taskColumns.has('merge_token')) db.exec('ALTER TABLE tasks ADD COLUMN merge_token TEXT');
   if (!taskColumns.has('merge_token_expires')) db.exec('ALTER TABLE tasks ADD COLUMN merge_token_expires INTEGER');
   if (!taskColumns.has('reject_count')) db.exec('ALTER TABLE tasks ADD COLUMN reject_count INTEGER NOT NULL DEFAULT 0');
+  // v4 -> v5: acceptance criteria are first-class, and unisolated auto-runs need an
+  // explicit per-task consent flag (non-git projects have no worktree isolation).
+  if (!taskColumns.has('acceptance')) db.exec('ALTER TABLE tasks ADD COLUMN acceptance TEXT');
+  if (!taskColumns.has('allow_unisolated')) db.exec('ALTER TABLE tasks ADD COLUMN allow_unisolated INTEGER NOT NULL DEFAULT 0');
   db.exec(`
     CREATE TABLE IF NOT EXISTS decisions (
       id TEXT PRIMARY KEY,
@@ -258,9 +264,11 @@ function createStore(db) {
     allProjects: db.prepare('SELECT * FROM projects ORDER BY created_at ASC'),
     getProject: db.prepare('SELECT * FROM projects WHERE id = ?'),
     getProjectByPath: db.prepare('SELECT * FROM projects WHERE path = ?'),
+    deleteProjectRow: db.prepare('DELETE FROM projects WHERE id = ?'),
+    countTasksByProject: db.prepare('SELECT COUNT(*) AS n FROM tasks WHERE project_id = ?'),
     insertTask: db.prepare(`
-      INSERT INTO tasks (id, project_id, title, prompt, agent, status, worktree_path, branch, session_id, permission_mode, depends_on, priority, queued_prompt, queued_resume, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, ?, ?)
+      INSERT INTO tasks (id, project_id, title, prompt, acceptance, agent, status, worktree_path, branch, session_id, permission_mode, allow_unisolated, depends_on, priority, queued_prompt, queued_resume, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, ?, ?)
     `),
     getTask: db.prepare('SELECT * FROM tasks WHERE id = ?'),
     allTasks: db.prepare('SELECT * FROM tasks ORDER BY updated_at DESC'),
@@ -282,6 +290,7 @@ function createStore(db) {
     getDecision: db.prepare('SELECT * FROM decisions WHERE id = ?'),
     decisionsByTask: db.prepare('SELECT * FROM decisions WHERE task_id = ? ORDER BY created_at ASC'),
     pendingDecisions: db.prepare("SELECT * FROM decisions WHERE status = 'pending' ORDER BY created_at ASC"),
+    openDecisions: db.prepare("SELECT * FROM decisions WHERE status IN ('pending', 'expired') ORDER BY created_at ASC"),
     getSetting: db.prepare('SELECT value_json FROM settings WHERE key = ?'),
     allSettings: db.prepare('SELECT key, value_json FROM settings ORDER BY key ASC'),
     insertArtifact: db.prepare(`
@@ -303,6 +312,11 @@ function createStore(db) {
     reportByDate: db.prepare('SELECT * FROM reports WHERE report_date = ? AND project_id = ?'),
     allReports: db.prepare('SELECT * FROM reports ORDER BY report_date DESC, updated_at DESC LIMIT ?'),
     reportsByProject: db.prepare('SELECT * FROM reports WHERE project_id = ? ORDER BY report_date DESC, updated_at DESC LIMIT ?'),
+    deleteEventsByTask: db.prepare('DELETE FROM events WHERE task_id = ?'),
+    deleteRunsByTask: db.prepare('DELETE FROM runs WHERE task_id = ?'),
+    deleteDecisionsByTask: db.prepare('DELETE FROM decisions WHERE task_id = ?'),
+    deleteArtifactsByTask: db.prepare('DELETE FROM artifacts WHERE task_id = ?'),
+    deleteTaskRow: db.prepare('DELETE FROM tasks WHERE id = ?'),
   };
 
   function getRow(stmt, ...args) { return stmt.get(...args); }
@@ -326,13 +340,18 @@ function createStore(db) {
     listProjects() { return allRows(q.allProjects); },
     getProject(id) { return getRow(q.getProject, id) ?? null; },
     findProjectByPath(projectPath) { return getRow(q.getProjectByPath, projectPath) ?? null; },
+    countTasksByProject(projectId) { return Number(getRow(q.countTasksByProject, projectId)?.n ?? 0); },
+    deleteProject(id) {
+      q.deleteProjectRow.run(id);
+      return this.getProject(id) === null;
+    },
 
-    createTask({ projectId, title, prompt, agent, permissionMode = 'acceptEdits', dependsOn = [], priority = 0 }) {
+    createTask({ projectId, title, prompt, acceptance = null, agent, permissionMode = 'acceptEdits', allowUnisolated = false, dependsOn = [], priority = 0 }) {
       const id = makeId();
       const ts = nowMs();
       const deps = JSON.stringify([...new Set((dependsOn ?? []).filter((v) => typeof v === 'string' && v))]);
       const prio = Number.isFinite(Number(priority)) ? Math.trunc(Number(priority)) : 0;
-      q.insertTask.run(id, projectId, title, prompt, agent, 'ready', null, null, null, permissionMode, deps, prio, ts, ts);
+      q.insertTask.run(id, projectId, title, prompt, acceptance || null, agent, 'ready', null, null, null, permissionMode, allowUnisolated ? 1 : 0, deps, prio, ts, ts);
       return this.getTask(id);
     },
     getTask(id) { return getRow(q.getTask, id) ?? null; },
@@ -412,6 +431,9 @@ function createStore(db) {
     getDecision(id) { return getRow(q.getDecision, id) ?? null; },
     listDecisions(taskId) { return allRows(q.decisionsByTask, taskId); },
     listPendingDecisions() { return allRows(q.pendingDecisions); },
+    /** Pending plus expired: expired cards stay answerable instead of becoming a
+     *  fake "ready to accept" review with no delivered work. */
+    listOpenDecisions() { return allRows(q.openDecisions); },
     updateDecision(id, patch) {
       const keys = Object.keys(patch).filter((k) => DECISION_FIELDS.has(k));
       if (!keys.length) return this.getDecision(id);
@@ -497,6 +519,33 @@ function createStore(db) {
       const cap = Math.max(1, Math.min(100, limit));
       return projectId ? allRows(q.reportsByProject, projectId, cap) : allRows(q.allReports, cap);
     },
+    /** Remove a task and every row that points at it. Artifact files are deleted by
+     *  the runtime before this runs; this is the database half of the cascade. */
+    deleteTaskCascade(taskId) {
+      db.exec('BEGIN');
+      try {
+        q.deleteEventsByTask.run(taskId);
+        q.deleteRunsByTask.run(taskId);
+        q.deleteDecisionsByTask.run(taskId);
+        q.deleteArtifactsByTask.run(taskId);
+        q.deleteTaskRow.run(taskId);
+        db.exec('COMMIT');
+      } catch (error) {
+        db.exec('ROLLBACK');
+        throw error;
+      }
+      return this.getTask(taskId) === null;
+    },
+
+    /** Consistent snapshot for user backup. VACUUM INTO must not race a writer in
+     *  this process, so callers invoke it from a request handler (single-threaded). */
+    backupTo(destination) {
+      const escaped = String(destination).replace(/'/g, "''");
+      db.exec("VACUUM INTO '" + escaped + "'");
+      return destination;
+    },
+
+
     /** A bridge restart kills every child it supervised; mark those runs/tasks so the
      *  UI never shows a phantom "running" row that has no process behind it. Queued
      *  tasks keep their status so the startup drain can honor concurrency limits and

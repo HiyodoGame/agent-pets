@@ -143,6 +143,12 @@ export function AcceptancePanel({
         </div>
       </header>
       <p className="review-summary">{task.summary?.trim() || t('console.review.summaryFallback')}</p>
+      <section className="review-acceptance">
+        <h3>{t('console.review.acceptanceTitle')}</h3>
+        {task.acceptance?.trim()
+          ? <p className="review-acceptance-text">{task.acceptance}</p>
+          : <p className="preview-muted">{t('console.review.acceptanceEmpty')}</p>}
+      </section>
       {task.last_feedback ? (
         <div className="review-feedback-history">
           <span>{t('console.review.lastFeedback')}</span>

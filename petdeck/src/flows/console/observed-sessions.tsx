@@ -66,6 +66,7 @@ export function ObservedSessionsPanel() {
   const [searchParams, setSearchParams] = useSearchParams()
   const focusParam = searchParams.get('observe')
   const [sessions, setSessions] = useState<ObservedSession[]>([])
+  const [now, setNow] = useState(0)
   const [loading, setLoading] = useState(true)
   const [refreshing, setRefreshing] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -83,6 +84,7 @@ export function ObservedSessionsPanel() {
     try {
       const snapshot = await getObservedSessions(20)
       setSessions(snapshot.sessions)
+      setNow(Date.now())
       setError(null)
     } catch (cause) {
       setError(runtimeErrorText(cause))
@@ -136,7 +138,12 @@ export function ObservedSessionsPanel() {
   }
 
   const archivedCount = sessions.filter((session) => archivedFlag(session, view)).length
-  const visible = sessions.filter((session) => !archivedFlag(session, view)).slice(0, VISIBLE)
+  const recentlyActive = (session: ObservedSession) => session.state === 'running'
+    || session.state === 'error'
+    || (now > 0 && session.updatedAt !== null && now - session.updatedAt < 24 * 60 * 60_000)
+  const visible = sessions
+    .filter((session) => !archivedFlag(session, view) && recentlyActive(session))
+    .slice(0, VISIBLE)
 
   // Desktop pet / tray deep link: /today?observe=<session or agent:session>.
   useEffect(() => {
@@ -157,6 +164,7 @@ export function ObservedSessionsPanel() {
           <Eye aria-hidden="true" />
           <h2>{t('console.observe.title')}</h2>
           <span className="observe-tag">{t('console.observe.readOnly')}</span>
+          <span className="observe-tag">{t('console.observe.externalHint')}</span>
         </div>
         <div className="observed-head-actions">
           {archivedCount > 0 ? (

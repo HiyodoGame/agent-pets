@@ -5,6 +5,7 @@
   "windows": ["pet", "main"],
   "permissions": [
     "core:default",
+    "dialog:allow-open",
     "core:window:allow-start-dragging",
     "core:window:allow-set-size",
     "core:window:allow-set-position",

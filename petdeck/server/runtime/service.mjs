@@ -3,6 +3,7 @@
 // The HTTP bridge is a thin adapter over this service; tests drive it directly with a
 // fake agent CLI.
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { openRuntimeDb, resolveDataDir, resolveWorktreesDir } from './db.mjs';
@@ -364,7 +365,7 @@ export function createRuntimeService({
   // ---- task decoration ----------------------------------------------------
 
   function pendingDecisionFor(taskId) {
-    return db.listDecisions(taskId).filter((d) => d.status === 'pending').at(-1) ?? null;
+    return db.listOpenDecisions().filter((d) => d.task_id === taskId).at(-1) ?? null;
   }
 
   function decorateTask(task, pending = null, project = null) {
@@ -467,7 +468,7 @@ export function createRuntimeService({
     const task = db.getTask(taskId);
     if (!task) return null;
     if (!['running', 'waiting', 'paused'].includes(task.status)) return null;
-    if (db.listDecisions(taskId).some((d) => d.status === 'pending')) return null;
+    if (db.listDecisions(taskId).some((d) => d.status === 'pending' || d.status === 'expired')) return null;
     const stored = prepared ? preparedRuns.get(runId) : null;
     const done = stored
       ? { task, summary: stored.summary ?? null, artifacts: stored.artifacts }
@@ -585,7 +586,7 @@ export function createRuntimeService({
   function maybeRequestDecision(taskId, runId, payload = {}) {
     const task = db.getTask(taskId);
     if (!task?.session_id) return null;
-    if (db.listDecisions(taskId).some((d) => d.status === 'pending')) return null;
+    if (db.listDecisions(taskId).some((d) => d.status === 'pending' || d.status === 'expired')) return null;
     const text = typeof payload.result === 'string' && payload.result.trim()
       ? payload.result
       : lastAssistantText(taskId, runId);
@@ -616,12 +617,9 @@ export function createRuntimeService({
     const now = Date.now();
     for (const decision of db.listPendingDecisions()) {
       if (!decision.expires_at || Number(decision.expires_at) > now) continue;
+      // Keep the task in `waiting`: an expired card is still answerable, and a task
+      // with no delivered work must never become reviewable by timeout.
       db.updateDecision(decision.id, { status: 'expired' });
-      const task = db.getTask(decision.task_id);
-      if (task?.status === 'waiting') {
-        db.updateTask(task.id, { status: 'review', reviewed_at: null });
-        recordEvent('task.review_requested', { summary: task.summary ?? null, decision_expired: true }, { taskId: decision.task_id, runId: decision.run_id });
-      }
       recordEvent('decision.expired', { decisionId: decision.id }, { taskId: decision.task_id, runId: decision.run_id });
     }
   }
@@ -665,10 +663,9 @@ export function createRuntimeService({
         .sort((a, b) => (Number(b.priority) - Number(a.priority)) || (a.created_at - b.created_at));
       for (const task of queued) {
         if (!hasCapacity()) break;
-        if (unmetDependencies(task).length) {
-          db.updateTask(task.id, { status: 'ready', queued_prompt: null, queued_resume: 0 });
-          continue;
-        }
+        // Stay queued until every dependency reaches completed/merged. Demoting to
+        // ready here used to strand dependent tasks forever after their parent finished.
+        if (unmetDependencies(task).length) continue;
         try {
           await launch(task.id, {
             resume: Boolean(task.queued_resume),
@@ -733,6 +730,40 @@ export function createRuntimeService({
     return agent;
   }
 
+  function permissionSemanticsOf(adapter, mode) {
+    const semantics = adapter?.capabilities?.permissionModeSemantics ?? adapter?.permissionSemantics ?? {};
+    return semantics[mode] ?? null;
+  }
+
+  function isAutoApproveMode(adapter, mode) {
+    const semantic = permissionSemanticsOf(adapter, mode);
+    // acceptEdits still writes files without asking; non-git projects need consent too.
+    return semantic === 'autoAll' || semantic === 'bypass' || semantic === 'autoEdits';
+  }
+
+  /** Non-git projects run in the user's real directory with no worktree. Letting an
+   *  auto-approving CLI change files there requires explicit per-task consent; the UI
+   *  asks once and retries with allowUnisolated. */
+  function assertUnisolatedApproved(task, project, adapter, allowUnisolated = false) {
+    if (project.kind === 'git' || !isAutoApproveMode(adapter, task.permission_mode)) return;
+    if (task.allow_unisolated || allowUnisolated) {
+      if (!task.allow_unisolated) db.updateTask(task.id, { allow_unisolated: 1 });
+      return;
+    }
+    const error = new RuntimeError(
+      'UNISOLATED_APPROVAL_REQUIRED',
+      'this is not a git project and the agent auto-approves tools; confirm the unisolated run explicitly',
+      409,
+    );
+    error.details = {
+      project: project.name,
+      agent: adapter.id,
+      permissionMode: task.permission_mode,
+      modeSemantic: permissionSemanticsOf(adapter, task.permission_mode),
+    };
+    throw error;
+  }
+
   /** A review can become visible in the same tick that the CLI result event is
    *  recorded, while its process is still finishing. Terminal runs no longer
    *  count as active so a human decision never races the exit hook. */
@@ -777,7 +808,7 @@ export function createRuntimeService({
 
   function listProjects() { return db.listProjects(); }
 
-  function createTask({ projectId, title, prompt, agent = DEFAULT_AGENT, permissionMode = 'acceptEdits', dependsOn = [], priority = 0 }) {
+  function createTask({ projectId, title, prompt, acceptance = null, agent = DEFAULT_AGENT, permissionMode = 'acceptEdits', allowUnisolated = false, dependsOn = [], priority = 0 }) {
     const project = requireProject(projectId);
     const adapter = requireAgent(agent);
     const deps = [...new Set((Array.isArray(dependsOn) ? dependsOn : []).filter((v) => typeof v === 'string' && v))];
@@ -791,8 +822,10 @@ export function createRuntimeService({
       projectId: project.id,
       title: requireText(title, 'title', 200),
       prompt: requireText(prompt, 'prompt'),
+      acceptance: typeof acceptance === 'string' && acceptance.trim() ? acceptance.trim().slice(0, 4000) : null,
       agent: adapter.id,
       permissionMode: mode,
+      allowUnisolated: Boolean(allowUnisolated),
       dependsOn: deps,
       priority,
     });
@@ -801,7 +834,7 @@ export function createRuntimeService({
 
   function listTasks(projectId = null) {
     expireDecisions();
-    const pending = new Map(db.listPendingDecisions().map((d) => [d.task_id, d]));
+    const pending = new Map(db.listOpenDecisions().map((d) => [d.task_id, d]));
     return db.listTasks(projectId).map((task) => decorateTask(task, pending.get(task.id)));
   }
 
@@ -832,21 +865,27 @@ export function createRuntimeService({
   }
 
   function listAgents() {
-    return [...adapterMap.values()].map((adapter) => ({
-      id: adapter.id,
-      name: adapter.name ?? adapter.id,
-      form: adapter.form ?? 'cli',
-      command: adapter.command ?? adapter.id,
-      capabilities: adapter.capabilities ?? {
+    return [...adapterMap.values()].map((adapter) => {
+      const capabilities = adapter.capabilities ?? {
         host: true, stream: true, resume: true, suspend: false, decisions: false,
         permissionModes: adapter.PERMISSION_MODES ?? ['default'],
-      },
-    }));
+      };
+      return {
+        id: adapter.id,
+        name: adapter.name ?? adapter.id,
+        form: adapter.form ?? 'cli',
+        command: adapter.command ?? adapter.id,
+        capabilities: {
+          ...capabilities,
+          permissionModeSemantics: capabilities.permissionModeSemantics ?? adapter.permissionSemantics ?? {},
+        },
+      };
+    });
   }
 
   function listDecisions() {
     expireDecisions();
-    return db.listPendingDecisions().map((decision) => {
+    return db.listOpenDecisions().map((decision) => {
       const task = db.getTask(decision.task_id);
       const project = task ? db.getProject(task.project_id) : null;
       return publicDecision(decision, {
@@ -1122,23 +1161,40 @@ export function createRuntimeService({
     return publicProposal(updated);
   }
 
-  async function confirmProposal(proposalId, { start = true } = {}) {
+  async function confirmProposal(proposalId, { start = true, allowUnisolated = false } = {}) {
     const proposal = db.getProposal(proposalId);
     if (!proposal) throw new RuntimeError('PROPOSAL_NOT_FOUND', 'proposal not found', 404);
     if (proposal.status !== 'pending') throw new RuntimeError('PROPOSAL_NOT_PENDING', 'proposal is no longer pending', 409);
     if (!proposal.project_id) throw new RuntimeError('PROPOSAL_PROJECT_REQUIRED', '确认前需要为提案选择项目', 409);
     const project = requireProject(proposal.project_id);
     const items = normalizeProposalItems(parseJsonValue(proposal.items_json, []), DEFAULT_AGENT);
+    if (start && !allowUnisolated && project.kind !== 'git') {
+      const risky = items.find((item) => {
+        const adapter = requireAgent(item.agent);
+        const mode = adapter.normalizePermissionMode ? adapter.normalizePermissionMode('acceptEdits') : 'acceptEdits';
+        return isAutoApproveMode(adapter, mode);
+      });
+      if (risky) {
+        const error = new RuntimeError(
+          'UNISOLATED_APPROVAL_REQUIRED',
+          'this proposal targets a non-git project with an auto-writing agent; confirm the unisolated run explicitly',
+          409,
+        );
+        error.details = { project: project.name, agent: risky.agent, title: risky.title };
+        throw error;
+      }
+    }
     const created = [];
     const refToTask = new Map();
     for (const item of items) {
-      const prompt = item.prompt + (item.acceptance ? '\n\n验收标准：\n' + item.acceptance : '');
       const task = createTask({
         projectId: project.id,
         title: item.title,
-        prompt,
+        prompt: item.prompt,
+        acceptance: item.acceptance,
         agent: item.agent,
         permissionMode: 'acceptEdits',
+        allowUnisolated,
         priority: item.priority,
       });
       refToTask.set(item.ref, task);
@@ -1162,11 +1218,12 @@ export function createRuntimeService({
       for (const createdTask of created) {
         const current = db.getTask(createdTask.id);
         if (unmetDependencies(current).length) {
-          dispatched.push({ taskId: createdTask.id, deferred: true, status: current?.status ?? 'ready' });
+          queueTask(current, { reason: 'dependency' });
+          dispatched.push({ taskId: createdTask.id, deferred: true, queued: true, status: 'queued' });
           continue;
         }
         try {
-          const launchResult = await startTask(createdTask.id);
+          const launchResult = await startTask(createdTask.id, { allowUnisolated });
           dispatched.push({ taskId: createdTask.id, ...launchResult });
         } catch (error) {
           dispatched.push({ taskId: createdTask.id, error: error?.message ?? String(error) });
@@ -1304,12 +1361,13 @@ export function createRuntimeService({
     return { cwd: wt.path, worktreePath: wt.path, branch: wt.branch };
   }
 
-  async function launch(taskId, { resume = false, prompt = null, permissionMode = null } = {}) {
+  async function launch(taskId, { resume = false, prompt = null, permissionMode = null, allowUnisolated = false } = {}) {
     assertNotActive(taskId);
     const task = requireTask(taskId);
     const project = requireProject(task.project_id);
     const adapter = requireAgent(task.agent);
     if (resume && !task.session_id) throw new RuntimeError('NO_SESSION', 'task has no session to resume', 409);
+    assertUnisolatedApproved(task, project, adapter, allowUnisolated);
     const text = requireText(prompt ?? (resume ? '继续上次未完成的工作。' : task.prompt), 'prompt');
 
     launching.add(taskId);
@@ -1372,6 +1430,9 @@ export function createRuntimeService({
       throw new RuntimeError('TASK_AWAITING_REVIEW', 'task already finished a run; review it, reject it, or create a new task', 409);
     }
     assertDependenciesMet(task);
+    const project = requireProject(task.project_id);
+    const adapter = requireAgent(task.agent);
+    assertUnisolatedApproved(task, project, adapter, opts.allowUnisolated === true);
     if (task.status === 'queued') {
       if (hasCapacity()) scheduleDrain();
       return { queued: true, taskId, runId: null, status: 'queued' };
@@ -1387,6 +1448,9 @@ export function createRuntimeService({
       throw new RuntimeError('TASK_AWAITING_REVIEW', 'task already finished a run; review it, reject it, or create a new task', 409);
     }
     if (!task.session_id) throw new RuntimeError('NO_SESSION', 'task has no session to resume', 409);
+    const project = requireProject(task.project_id);
+    const adapter = requireAgent(task.agent);
+    assertUnisolatedApproved(task, project, adapter, opts.allowUnisolated === true);
     if (task.status === 'queued') return { queued: true, taskId, runId: null, status: 'queued' };
     if (!hasCapacity()) return queueTask(task, { resume: true, prompt: opts.prompt ?? null });
     return launch(taskId, { ...opts, resume: true });
@@ -1432,6 +1496,9 @@ export function createRuntimeService({
     if (current && !current.handle) throw new RuntimeError('TASK_STARTING', 'task is still starting', 409);
     if (!current) {
       if (task.status === 'queued' || task.status === 'waiting') {
+        for (const decision of db.listOpenDecisions().filter((row) => row.task_id === taskId)) {
+          db.updateDecision(decision.id, { status: 'cancelled' });
+        }
         db.updateTask(taskId, { status: 'stopped', queued_prompt: null, queued_resume: 0 });
         recordEvent('run.stopped', { phantom: false, was: task.status }, { taskId, runId: null });
         scheduleDrain();
@@ -1490,6 +1557,7 @@ export function createRuntimeService({
       db.updateTask(taskId, { status: 'completed', reviewed_at: now, merge_token: null, merge_token_expires: null });
       recordEvent('task.accepted', { merge_required: false }, { taskId, runId: null });
       lifecycle('info', 'task.accepted', { taskId, mergeRequired: false });
+      scheduleDrain();
       return { task: getTaskView(taskId), merge_required: false, merge_token: null, merge_token_expires: null };
     }
     await assertWorktreeClean(task);
@@ -1653,6 +1721,7 @@ export function createRuntimeService({
       });
       recordEvent('task.merged', { branch: task.branch, base }, { taskId, runId: null });
       lifecycle('info', 'task.merged', { taskId, branch: task.branch, base });
+      scheduleDrain();
       return getTaskDetail(taskId);
     } finally {
       taskOperations.delete(taskId);
@@ -1671,14 +1740,15 @@ export function createRuntimeService({
       merge_token_expires: null,
     });
     recordEvent('task.merge_abandoned', { branch: task.branch }, { taskId, runId: null });
+    scheduleDrain();
     return getTaskDetail(taskId);
   }
 
   async function cleanupTask(taskId, { discard = false } = {}) {
     const task = requireTask(taskId);
     assertNotActive(taskId);
-    if (!['merged', 'completed', 'stopped'].includes(task.status)) {
-      throw new RuntimeError('TASK_NOT_CLEANABLE', 'task must be merged, completed or stopped before cleanup', 409);
+    if (!['merged', 'completed', 'stopped', 'failed'].includes(task.status)) {
+      throw new RuntimeError('TASK_NOT_CLEANABLE', 'task must be merged, completed, stopped or failed before cleanup', 409);
     }
     const project = requireProject(task.project_id);
     // Deleting a branch is destructive. Prove it is already contained in the base
@@ -1760,7 +1830,7 @@ export function createRuntimeService({
     const decision = db.getDecision(decisionId);
     if (!decision) throw new RuntimeError('DECISION_NOT_FOUND', 'decision not found', 404);
     if (decision.status === 'answered') throw new RuntimeError('DECISION_ANSWERED', 'decision already answered', 409);
-    if (decision.status !== 'pending') throw new RuntimeError('DECISION_EXPIRED', 'decision is no longer pending', 409);
+    if (decision.status !== 'pending' && decision.status !== 'expired') throw new RuntimeError('DECISION_EXPIRED', 'decision is no longer pending', 409);
     const task = requireTask(decision.task_id);
     if (!task.session_id) throw new RuntimeError('NO_SESSION', 'task has no session to write the answer back to', 409);
     const options = parseOptions(decision);
@@ -1789,6 +1859,57 @@ export function createRuntimeService({
     return { decision: publicDecision(updated), task: getTaskView(task.id), ...result };
   }
 
+  async function deleteTask(taskId, { discard = false } = {}) {
+    const task = requireTask(taskId);
+    assertNotActive(taskId);
+    if (['running', 'waiting', 'paused', 'review', 'pending_merge'].includes(task.status)) {
+      throw new RuntimeError('TASK_DELETE_BLOCKED', 'stop the task and resolve its review/merge before deleting it', 409);
+    }
+    if (task.worktree_path || task.branch) {
+      if (!['merged', 'completed', 'stopped', 'failed'].includes(task.status)) {
+        throw new RuntimeError('TASK_DELETE_REQUIRES_CLEANUP', 'clean up this task worktree before deleting it', 409);
+      }
+      await cleanupTask(taskId, { discard });
+    }
+    const runs = db.listRuns(taskId);
+    for (const artifact of db.listArtifacts(taskId)) removeStoredArtifact(db, artifact);
+    try { fs.rmSync(path.join(artifactRoot, taskId), { recursive: true, force: true }); } catch { /* best effort */ }
+    for (const run of runs) {
+      try { fs.rmSync(path.join(transcriptRoot, run.id), { recursive: true, force: true }); } catch { /* best effort */ }
+    }
+    for (const other of db.listTasks()) {
+      const deps = parseJsonArray(other.depends_on);
+      if (!deps.includes(taskId)) continue;
+      db.updateTask(other.id, { depends_on: JSON.stringify(deps.filter((id) => id !== taskId)) });
+    }
+    db.deleteTaskCascade(taskId);
+    lifecycle('info', 'task.deleted', { taskId });
+    scheduleDrain();
+    return { ok: true, taskId };
+  }
+
+  function deleteProject(projectId) {
+    const project = requireProject(projectId);
+    const count = db.countTasksByProject(projectId);
+    if (count > 0) {
+      const error = new RuntimeError('PROJECT_HAS_TASKS', 'remove or delete its tasks before removing the project', 409);
+      error.details = { project: project.name, tasks: count };
+      throw error;
+    }
+    db.deleteProject(projectId);
+    lifecycle('info', 'project.deleted', { projectId });
+    return { ok: true, projectId };
+  }
+
+  function createBackup() {
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    const file = path.join(os.tmpdir(), 'petdeck-backup-' + stamp + '.sqlite');
+    db.backupTo(file);
+    const stat = fs.statSync(file);
+    lifecycle('info', 'backup.created', { bytes: stat.size });
+    return { path: file, name: path.basename(file), bytes: stat.size };
+  }
+
   function activeTaskIds() { return [...new Set([...active.keys(), ...launching])]; }
 
   async function shutdown() {
@@ -1803,6 +1924,7 @@ export function createRuntimeService({
     bus,
     registerProject,
     listProjects,
+    deleteProject,
     createTask,
     listTasks,
     getTaskDetail,
@@ -1824,6 +1946,8 @@ export function createRuntimeService({
     mergeTask,
     abandonMerge,
     cleanupTask,
+    deleteTask,
+    createBackup,
     listArtifacts,
     addArtifact,
     removeArtifact,

@@ -4,6 +4,7 @@ import { ArrowLeft, ChevronDown, Loader2, Pause, Play, RotateCcw, Square, Termin
 import {
   cleanupTask,
   continueTask,
+  deleteTask,
   listAgents,
   listEvents,
   pauseTask,
@@ -26,6 +27,8 @@ import { AcceptancePanel, ArtifactPanel, MergePanel } from './review-panels.tsx'
 import { EmptyState, TaskStatusBadge, statusLabel } from './task-bits.tsx'
 import { InterruptBanner } from './interrupt-banner.tsx'
 import { shouldCommitTaskRequest, type TaskRequestStamp } from './task-request.ts'
+import { withUnisolatedConsent } from './unisolated.ts'
+import { isAutoWriteMode, permissionModeLabel } from './permission-modes.ts'
 
 type TaskAction = 'start' | 'stop' | 'resume' | 'pause' | 'continue'
 
@@ -51,6 +54,7 @@ export function TaskPage() {
   const [actionError, setActionError] = useState<string | null>(null)
   const [busy, setBusy] = useState<TaskAction | null>(null)
   const [cleanupBusy, setCleanupBusy] = useState(false)
+  const [deleteBusy, setDeleteBusy] = useState(false)
   const [agents, setAgents] = useState<AgentInfo[]>([])
   const [mergeAuthorization, setMergeAuthorization] = useState<{ taskId: string; token: string | null; expiresAt: number | null } | null>(null)
   const [follow, setFollow] = useState(true)
@@ -210,8 +214,8 @@ export function TaskPage() {
     setActionError(null)
     try {
       let next: TaskDetail | null = null
-      if (kind === 'start') await startTask(actionTaskId)
-      else if (kind === 'resume') await resumeTask(actionTaskId)
+      if (kind === 'start') await withUnisolatedConsent((allow) => startTask(actionTaskId, { allowUnisolated: allow }), t('console.task.unisolatedConfirm'))
+      else if (kind === 'resume') await withUnisolatedConsent((allow) => resumeTask(actionTaskId, { allowUnisolated: allow }), t('console.task.unisolatedConfirm'))
       else if (kind === 'stop') next = await stopTask(actionTaskId)
       else if (kind === 'pause') next = await pauseTask(actionTaskId)
       else next = await continueTask(actionTaskId)
@@ -265,6 +269,33 @@ export function TaskPage() {
     }
   }
 
+  async function removeTask(discard = false) {
+    if (deleteBusy && !discard) return
+    if (!discard && !window.confirm(t('console.task.deleteConfirm'))) return
+    setDeleteBusy(true)
+    setActionError(null)
+    try {
+      await deleteTask(taskId, { discard })
+      navigate('/tasks')
+    } catch (cause) {
+      if (cause instanceof RuntimeClientError && cause.code === 'TASK_BRANCH_UNMERGED' && !discard) {
+        const details = cause.details as { branch?: string; base?: string | null; commits?: string[] } | null
+        const commits = Array.isArray(details?.commits) ? details.commits : []
+        const proceed = window.confirm(t('console.cleanup.unmergedConfirm', {
+          branch: details?.branch ?? '',
+          base: details?.base ?? '—',
+          n: commits.length,
+          commits: commits.slice(0, 5).join('\n') || '—',
+        }))
+        if (proceed) return removeTask(true)
+        return
+      }
+      setActionError(t('console.task.deleteFailed', { message: runtimeErrorText(cause) }))
+    } finally {
+      setDeleteBusy(false)
+    }
+  }
+
   async function cleanup() {
     if (cleanupBusy || !canCleanup) return
     if (!window.confirm(t('console.cleanup.confirm'))) return
@@ -281,10 +312,12 @@ export function TaskPage() {
   const task = detail?.task
   const runs = detail?.runs ?? []
   const decisions = detail?.decisions ?? []
-  const pendingDecision = decisions.find((decision) => decision.status === 'pending') ?? null
+  const pendingDecision = decisions.find((decision) => decision.status === 'pending' || decision.status === 'expired') ?? null
+  const taskAgent = agents.find((item) => item.id === task?.agent) ?? null
   const canStart = task ? task.status === 'ready' || task.status === 'stopped' || task.status === 'failed' : false
   const canResume = Boolean(task?.session_id) && !task?.active && (task?.status === 'stopped' || task?.status === 'failed')
-  const canCleanup = Boolean(task && (task.status === 'merged' || task.status === 'completed' || task.status === 'stopped') && (task.branch || task.worktree_path))
+  const canCleanup = Boolean(task && (task.status === 'merged' || task.status === 'completed' || task.status === 'stopped' || task.status === 'failed') && (task.branch || task.worktree_path))
+  const canDelete = Boolean(task && !['running', 'waiting', 'paused', 'review', 'pending_merge'].includes(task.status))
   const currentMergeAuthorization = task && mergeAuthorization?.taskId === task.id ? mergeAuthorization : null
   const meta = useMemo(() => {
     if (!detail) return [] as [string, string][]
@@ -296,7 +329,7 @@ export function TaskPage() {
       [t('console.meta.branch'), item?.branch ?? '—'],
       [t('console.meta.worktree'), item?.worktree_path ?? '—'],
       [t('console.meta.agent'), item?.agent ?? '—'],
-      [t('console.meta.permission'), item?.permission_mode ?? '—'],
+      [t('console.meta.permission'), item ? permissionModeLabel(taskAgent, item.permission_mode) : '—'],
       [t('console.meta.session'), item?.session_id ?? '—'],
       [t('console.meta.depends'), item?.depends_on?.length ? String(item.depends_on.length) : '—'],
       [t('console.meta.decisions'), String(detail.decisions.length)],
@@ -304,7 +337,7 @@ export function TaskPage() {
       [t('console.meta.duration'), run ? formatDuration(run.started_at, run.ended_at) : '—'],
       [t('console.meta.runs'), String(detail.runs.length)],
     ] as [string, string][]
-  }, [detail, locale])
+  }, [detail, locale, taskAgent])
 
   if ((loading || routeChanged) && !detail) {
     return <section className="console-page"><div className="page-loading"><Loader2 className="spin" aria-hidden="true" />{t('common.loading')}</div></section>
@@ -378,10 +411,18 @@ export function TaskPage() {
               ) : null}
             </>
           )}
+          {canDelete ? (
+            <button type="button" className="button danger" disabled={deleteBusy} onClick={() => void removeTask()}>
+              {deleteBusy ? <Loader2 className="spin" aria-hidden="true" /> : <Trash2 aria-hidden="true" />}{t('console.task.deleteTask')}
+            </button>
+          ) : null}
         </div>
       </header>
 
       {(error || actionError || streamError) && <p className="console-banner error" role="alert">{actionError ?? error ?? streamError}</p>}
+      {task.project_kind === 'dir' && isAutoWriteMode(taskAgent, task.permission_mode) ? (
+        <p className="console-banner" role="note">{t('console.task.unisolatedHint')}</p>
+      ) : null}
       {task.status === 'queued' ? <p className="console-banner">{t('console.task.queuedNotice')}</p> : null}
       <InterruptBanner task={task} busy={busy === 'resume'} canResume={canResume} onResume={() => void runAction('resume')} />
 
@@ -458,6 +499,10 @@ export function TaskPage() {
           <section className="panel-card">
             <header className="panel-card-head"><h2>{t('console.task.promptTitle')}</h2></header>
             <p className="meta-prompt">{task.prompt}</p>
+          </section>
+          <section className="panel-card">
+            <header className="panel-card-head"><h2>{t('console.task.acceptanceTitle')}</h2></header>
+            <p className="meta-prompt">{task.acceptance?.trim() || t('console.task.acceptanceEmpty')}</p>
           </section>
           <ArtifactPanel taskId={task.id} artifacts={detail.artifacts} onChanged={() => refresh()} />
           <section className="panel-card">

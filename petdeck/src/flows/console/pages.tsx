@@ -1,7 +1,8 @@
 import { useEffect, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { Bot, AlertTriangle, Check, Eye, FolderGit2, FolderPlus, Loader2, Plus, Settings2, X } from 'lucide-react'
+import { Bot, AlertTriangle, Check, Eye, FolderGit2, FolderPlus, Loader2, Plus, Settings2, Trash2, X } from 'lucide-react'
 import {
+  deleteProject,
   getObservedSessions,
   getSettings,
   listAgents,
@@ -25,6 +26,7 @@ import { ManagerSettingsSection } from './manager-settings.tsx'
 import { RuntimeStatusCard } from './runtime-status-card.tsx'
 import { StorageCard } from './storage-card.tsx'
 import { UpdateCard } from './update-card.tsx'
+import { permissionModeLabel } from './permission-modes.ts'
 
 export function ProjectsPage() {
   const { locale } = useLocale()
@@ -32,7 +34,23 @@ export function ProjectsPage() {
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [dialogOpen, setDialogOpen] = useState(false)
+  const [removing, setRemoving] = useState<string | null>(null)
   const [tick, setTick] = useState(0)
+
+  async function removeProject(project: Project) {
+    if (removing) return
+    if (!window.confirm(t('console.projects.removeConfirm', { name: project.name }))) return
+    setRemoving(project.id)
+    setError(null)
+    try {
+      await deleteProject(project.id)
+      setProjects((current) => current.filter((item) => item.id !== project.id))
+    } catch (cause) {
+      setError(runtimeErrorText(cause))
+    } finally {
+      setRemoving(null)
+    }
+  }
 
   useEffect(() => {
     let disposed = false
@@ -76,6 +94,10 @@ export function ProjectsPage() {
                 <footer className="project-card-foot">
                   <span>{t('console.projects.added')} {formatRelative(project.created_at, locale)}</span>
                   <span className="project-id" title={project.id}>{project.id.slice(0, 8)}</span>
+                  <button type="button" className="button danger small" disabled={removing === project.id} onClick={() => void removeProject(project)}>
+                    {removing === project.id ? <Loader2 className="spin" aria-hidden="true" /> : <Trash2 aria-hidden="true" />}
+                    {t('console.projects.remove')}
+                  </button>
                 </footer>
               </article>
             ))}
@@ -230,7 +252,7 @@ export function AgentsPage() {
                   })}
                   <div data-on={agent.capabilities.permissionModes.length > 0}>
                     <dt>{t('console.agents.cap.permissionModes')}</dt>
-                    <dd className="capability-modes">{agent.capabilities.permissionModes.join(' · ') || '—'}</dd>
+                    <dd className="capability-modes">{agent.capabilities.permissionModes.map((mode) => permissionModeLabel(agent, mode)).join(' · ') || '—'}</dd>
                   </div>
                 </dl>
                 {stat ? <ObserveStats stat={stat} locale={locale} /> : null}

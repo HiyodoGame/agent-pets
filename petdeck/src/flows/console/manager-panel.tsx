@@ -18,6 +18,7 @@ import {
 import { t, useLocale } from '../../i18n/index.ts'
 import { formatRelative } from './format.ts'
 import { runtimeErrorText } from './runtime-error.ts'
+import { withUnisolatedConsent } from './unisolated.ts'
 
 const AGENT_OPTIONS = ['claude-code', 'kimi-code', 'opencode'] as const
 
@@ -131,7 +132,10 @@ export function ManagerPanel({ projects, onDispatched }: ManagerPanelProps) {
     setError(null)
     setNotice(null)
     try {
-      const result = await confirmProposal(proposal.id, true)
+      const result = await withUnisolatedConsent(
+        (allow) => confirmProposal(proposal.id, true, { allowUnisolated: allow }),
+        t('console.task.unisolatedConfirm'),
+      )
       const started = result.started.filter((item) => !item.deferred && !item.error).length
       const deferred = result.started.filter((item) => item.deferred).length
       setNotice(t('console.manager.dispatchResult', { n: result.tasks.length, m: started }) + (deferred > 0 ? ' ' + t('console.manager.deferred', { n: deferred }) : ''))

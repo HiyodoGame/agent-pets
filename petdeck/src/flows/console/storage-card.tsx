@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useState } from 'react'
-import { AlertTriangle, Database, Loader2, RefreshCw, Trash2 } from 'lucide-react'
+import { AlertTriangle, Database, Download, Loader2, RefreshCw, Trash2 } from 'lucide-react'
 import { bridgeConfigError } from '../../adapters/bridge-client.ts'
 import {
+  backupDatabase,
   cleanupRunTranscripts,
   getStorageUsage,
   type StorageCleanupResult,
@@ -27,8 +28,10 @@ export function StorageCard() {
   const [loading, setLoading] = useState(true)
   const [refreshing, setRefreshing] = useState(false)
   const [cleaning, setCleaning] = useState(false)
+  const [backingUp, setBackingUp] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [cleaned, setCleaned] = useState<StorageCleanupResult | null>(null)
+  const [backupNotice, setBackupNotice] = useState<string | null>(null)
 
   const load = useCallback(async () => {
     try {
@@ -69,6 +72,29 @@ export function StorageCard() {
     }
   }
 
+  async function backup() {
+    if (backingUp) return
+    setBackingUp(true)
+    setError(null)
+    setBackupNotice(null)
+    try {
+      const blob = await backupDatabase()
+      const url = URL.createObjectURL(blob)
+      const anchor = document.createElement('a')
+      anchor.href = url
+      anchor.download = 'petdeck-backup-' + new Date().toISOString().slice(0, 10) + '.sqlite'
+      document.body.appendChild(anchor)
+      anchor.click()
+      anchor.remove()
+      window.setTimeout(() => URL.revokeObjectURL(url), 10_000)
+      setBackupNotice(t('console.settings.storageBackupDone', { size: formatBytes(blob.size) }))
+    } catch (cause) {
+      setError(t('console.settings.storageBackupFailed') + '：' + runtimeErrorText(cause))
+    } finally {
+      setBackingUp(false)
+    }
+  }
+
   const offlineReason = bridgeConfigError()
 
   return (
@@ -106,11 +132,16 @@ export function StorageCard() {
             {t('console.settings.storageLine', { runs: usage.runCount, days: usage.runKeepDays })}
           </p>
           <div className="settings-actions">
+            <button type="button" className="button" disabled={backingUp} onClick={() => void backup()}>
+              {backingUp ? <Loader2 className="spin" aria-hidden="true" /> : <Download aria-hidden="true" />}
+              {backingUp ? t('console.settings.storageBackingUp') : t('console.settings.storageBackup')}
+            </button>
             <button type="button" className="button" disabled={cleaning} onClick={() => void clean()}>
               {cleaning ? <Loader2 className="spin" aria-hidden="true" /> : <Trash2 aria-hidden="true" />}
               {cleaning ? t('console.settings.storageCleaning') : t('console.settings.storageClean')}
             </button>
           </div>
+          {backupNotice ? <p className="diag-result" role="status">{backupNotice}</p> : null}
           {cleaned ? (
             <p className="diag-result" role="status">
               {t('console.settings.storageCleaned', { n: cleaned.removed, size: formatBytes(cleaned.bytes) })}
@@ -118,6 +149,9 @@ export function StorageCard() {
           ) : null}
           <p className="settings-note">
             {t('console.settings.storageCleanHint', { days: usage.runKeepDays })}
+          </p>
+          <p className="settings-note">
+            {t('console.settings.storageBackupHint')}
           </p>
         </div>
       ) : (

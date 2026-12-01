@@ -4,17 +4,11 @@ import { createTask, listAgents, type AgentInfo, type Project, type Task } from 
 import { t } from '../../i18n/index.ts'
 import { runtimeErrorText } from './runtime-error.ts'
 import { useFocusTrap } from './focus-trap.ts'
-
-const MODE_LABEL: Record<string, Parameters<typeof t>[0]> = {
-  acceptEdits: 'console.mode.acceptEdits',
-  default: 'console.mode.default',
-  plan: 'console.mode.plan',
-  bypassPermissions: 'console.mode.bypass',
-}
+import { isAutoApproveMode, modeOptions, needsUnisolatedConsent, permissionModeLabel } from './permission-modes.ts'
 
 const FALLBACK_AGENTS: AgentInfo[] = [
-  { id: 'claude-code', name: 'Claude Code', form: 'cli', command: 'claude', capabilities: { host: true, stream: true, resume: true, suspend: true, decisions: true, permissionModes: ['default', 'acceptEdits', 'plan', 'bypassPermissions'] } },
-  { id: 'kimi-code', name: 'Kimi Code', form: 'cli', command: 'kimi', capabilities: { host: true, stream: true, resume: true, suspend: true, decisions: true, permissionModes: ['default'] } },
+  { id: 'claude-code', name: 'Claude Code', form: 'cli', command: 'claude', capabilities: { host: true, stream: true, resume: true, suspend: true, decisions: true, permissionModes: ['default', 'acceptEdits', 'plan', 'bypassPermissions'], permissionModeSemantics: { default: 'ask', acceptEdits: 'autoEdits', plan: 'plan', bypassPermissions: 'bypass' } } },
+  { id: 'kimi-code', name: 'Kimi Code', form: 'cli', command: 'kimi', capabilities: { host: true, stream: true, resume: true, suspend: true, decisions: true, permissionModes: ['default'], permissionModeSemantics: { default: 'autoAll' } } },
 ]
 
 export function NewTaskDialog({ projects, tasks = [], defaultProjectId, onClose, onCreated }: {
@@ -27,9 +21,11 @@ export function NewTaskDialog({ projects, tasks = [], defaultProjectId, onClose,
   const [projectId, setProjectId] = useState(defaultProjectId ?? projects[0]?.id ?? '')
   const [title, setTitle] = useState('')
   const [prompt, setPrompt] = useState('')
+  const [acceptance, setAcceptance] = useState('')
   const [agents, setAgents] = useState<AgentInfo[]>(FALLBACK_AGENTS)
   const [agent, setAgent] = useState(FALLBACK_AGENTS[0].id)
   const [permissionMode, setPermissionMode] = useState(FALLBACK_AGENTS[0].capabilities.permissionModes[1] ?? 'default')
+  const [allowUnisolated, setAllowUnisolated] = useState(false)
   const [dependsOn, setDependsOn] = useState<string[]>([])
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -53,10 +49,10 @@ export function NewTaskDialog({ projects, tasks = [], defaultProjectId, onClose,
   }, [])
 
   const current = agents.find((item) => item.id === agent) ?? agents[0]
-  const modes = useMemo(
-    () => current?.capabilities.permissionModes?.length ? current.capabilities.permissionModes : ['default'],
-    [current],
-  )
+  const currentProject = projects.find((project) => project.id === projectId) ?? null
+  const modes = useMemo(() => modeOptions(current), [current])
+  const autoApprove = isAutoApproveMode(current, permissionMode)
+  const unisolatedConsent = needsUnisolatedConsent(currentProject?.kind, current, permissionMode)
   const candidates = useMemo(
     () => tasks.filter((task) => task.project_id === projectId && task.status !== 'completed'),
     [tasks, projectId],
@@ -66,15 +62,29 @@ export function NewTaskDialog({ projects, tasks = [], defaultProjectId, onClose,
     if (!modes.includes(permissionMode)) setPermissionMode(modes.includes('acceptEdits') ? 'acceptEdits' : modes[0])
   }, [agent, modes, permissionMode])
 
+  useEffect(() => {
+    setAllowUnisolated(false)
+  }, [projectId, agent, permissionMode])
+
   async function submit(event: FormEvent) {
     event.preventDefault()
     if (busy) return
     if (!projectId) { setError(t('console.error.noProject')); return }
     if (!title.trim() || !prompt.trim()) { setError(t('console.error.required')); return }
+    if (unisolatedConsent && !allowUnisolated) { setError(t('console.newTask.unisolatedWarning')); return }
     setBusy(true)
     setError(null)
     try {
-      const task = await createTask({ projectId, title: title.trim(), prompt: prompt.trim(), agent, permissionMode, dependsOn })
+      const task = await createTask({
+        projectId,
+        title: title.trim(),
+        prompt: prompt.trim(),
+        acceptance: acceptance.trim() || undefined,
+        agent,
+        permissionMode,
+        allowUnisolated,
+        dependsOn,
+      })
       onCreated(task)
     } catch (cause) {
       setError(runtimeErrorText(cause))
@@ -109,6 +119,11 @@ export function NewTaskDialog({ projects, tasks = [], defaultProjectId, onClose,
             <span>{t('console.field.prompt')}</span>
             <textarea value={prompt} rows={6} onChange={(event) => setPrompt(event.target.value)} placeholder={t('console.field.promptPlaceholder')} />
           </label>
+          <label className="field">
+            <span>{t('console.field.acceptance')}</span>
+            <textarea value={acceptance} rows={3} maxLength={4000} onChange={(event) => setAcceptance(event.target.value)} placeholder={t('console.field.acceptancePlaceholder')} />
+            <span className="field-hint">{t('console.field.acceptanceHint')}</span>
+          </label>
           <div className="field-row">
             <label className="field">
               <span>{t('console.field.agent')}</span>
@@ -119,10 +134,20 @@ export function NewTaskDialog({ projects, tasks = [], defaultProjectId, onClose,
             <label className="field">
               <span>{t('console.field.permission')}</span>
               <select value={permissionMode} onChange={(event) => setPermissionMode(event.target.value)}>
-                {modes.map((mode) => <option key={mode} value={mode}>{t(MODE_LABEL[mode] ?? 'console.mode.default')}</option>)}
+                {modes.map((mode) => <option key={mode} value={mode}>{permissionModeLabel(current, mode)}</option>)}
               </select>
             </label>
           </div>
+          {autoApprove ? <p className="console-banner" role="note">{t('console.newTask.autoWarning')}</p> : null}
+          {unisolatedConsent ? (
+            <>
+              <p className="console-banner error" role="alert">{t('console.newTask.unisolatedWarning')}</p>
+              <label className="dependency-item">
+                <input type="checkbox" checked={allowUnisolated} onChange={(event) => setAllowUnisolated(event.target.checked)} />
+                <span>{t('console.newTask.unisolatedConsent')}</span>
+              </label>
+            </>
+          ) : null}
           <fieldset className="field dependency-field">
             <legend>{t('console.field.dependsOn')}</legend>
             <p className="field-hint">{t('console.field.dependsOnHint')}</p>
@@ -145,7 +170,7 @@ export function NewTaskDialog({ projects, tasks = [], defaultProjectId, onClose,
           {error && <p className="form-error" role="alert">{error}</p>}
           <footer className="console-dialog-actions">
             <button type="button" className="button ghost" disabled={busy} onClick={() => { if (!busy) onClose() }}>{t('common.cancel')}</button>
-            <button type="submit" className="button primary" disabled={busy || projects.length === 0}>
+            <button type="submit" className="button primary" disabled={busy || projects.length === 0 || (unisolatedConsent && !allowUnisolated)}>
               {busy ? <Loader2 className="spin" aria-hidden="true" /> : null}
               {t('console.newTask.create')}
             </button>

@@ -150,6 +150,15 @@ export function normalizePermissionMode(value) {
   return PERMISSION_MODES.includes(value) ? value : DEFAULT_PERMISSION_MODE;
 }
 
+// UI semantics per permission mode. The bridge passes this through so the console
+// can label what the mode actually does instead of guessing from the id.
+export const permissionSemantics = {
+  default: 'ask',
+  acceptEdits: 'autoEdits',
+  bypassPermissions: 'bypass',
+  plan: 'plan',
+};
+
 export const capabilities = {
   host: true,
   stream: true,
@@ -157,6 +166,7 @@ export const capabilities = {
   suspend: true,
   decisions: true,
   permissionModes: PERMISSION_MODES,
+  permissionModeSemantics: permissionSemantics,
 };
 
-export default { id, name, form, command, buildArgs, parseLine, normalizePermissionMode, PERMISSION_MODES, capabilities };
+export default { id, name, form, command, buildArgs, parseLine, normalizePermissionMode, PERMISSION_MODES, capabilities, permissionSemantics };

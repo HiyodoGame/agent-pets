@@ -22,6 +22,10 @@ const CODE_KEYS: Record<string, MessageKey> = {
   TASK_BRANCH_UNMERGED: 'console.error.branchUnmerged',
   MANAGER_NOT_CONFIGURED: 'console.error.managerNotConfigured',
   ARTIFACT_INVALID: 'console.error.artifactInvalid',
+  UNISOLATED_APPROVAL_REQUIRED: 'console.error.unisolatedRequired',
+  PROJECT_HAS_TASKS: 'console.error.projectHasTasks',
+  TASK_DELETE_BLOCKED: 'console.error.taskDeleteBlocked',
+  TASK_DELETE_REQUIRES_CLEANUP: 'console.error.taskDeleteCleanup',
 }
 
 export interface RuntimeErrorInfo {

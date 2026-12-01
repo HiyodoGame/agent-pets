@@ -38,8 +38,14 @@ export function DecisionCard({ decision, compact = false, onAnswered }: Decision
       <header className="decision-card-head">
         <span className="decision-card-kicker"><Check aria-hidden="true" />{t('console.task.decisionTitle')}</span>
         {decision.task_title ? <span className="decision-card-task">{decision.task_title}</span> : null}
+        {decision.status === 'expired' ? <span className="decision-card-expired">{t('console.task.decisionExpired')}</span> : null}
       </header>
       <p className="decision-card-question">{decision.question}</p>
+      {compact ? null : (
+        <p className="decision-card-note">
+          {decision.status === 'expired' ? t('console.task.decisionExpiredHint') : t('console.task.decisionHint')}
+        </p>
+      )}
       {decision.options.length > 0 ? (
         <div className="decision-card-options">
           {decision.options.map((label, index) => (
