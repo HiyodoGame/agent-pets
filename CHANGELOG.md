@@ -4,6 +4,18 @@
 
 ## [未发布]
 
+### 新增
+
+- **无障碍门禁**：`npm run test:e2e` 新增 axe-core 扫描（`e2e/a11y.spec.ts`）：演示控制台 9 页 + 3 个交互态（新建任务对话框、观察抽屉、PR 表单）+ 桌宠窗口，在深浅两套主题下各扫一遍，critical / serious 直接阻断，moderate / minor 记入 `test-results/axe-<主题>.json`；另有一条用例把滚动容器强制撑出溢出后校验键盘可达。`axe-core@4.14.1` 以固定版本加入开发依赖（MPL-2.0，不进安装包）。边界：Chromium 演示模式，不是 Tauri WebView2 窗口；门禁只跑中文界面。
+
+### 修复
+
+- **无障碍（axe serious/moderate）**：侧栏连接状态圆点不再在无角色的 `span` 上使用 `aria-label`（标题栏已有 `role="status"` 播报同一状态）；外观切换按钮的可访问名称改为可见文案「深色外观 / 浅色外观」，并去掉与动作语义冲突的 `aria-pressed`；任务事件流改为可聚焦区域（`tabIndex=0` + `role="region"` + 名称），任务说明、验收标准、工具输入/输出、合并 diff、冲突列表、更新说明、经理消息、观察转录、今日预览等滚动区在溢出时可用键盘聚焦；浅色主题 `text-tertiary` 由 `#756b75` 调整为 `#70666f`，在悬停 / 选中 / 高亮行（elevated / spotlight / fill-secondary）上达到 AA（此前 4.23–4.42:1）；危险按钮悬停态文字改用 `error-hover`（令牌对比度 4.00 → 5.42:1）；桌宠窗口补隐藏 `h1`；顺带修正两处引用未定义 `--color-text-primary` 的失效声明。修复前扫描命中 4 条 serious + 1 条 moderate，修复后 13 个状态 × 深浅两套主题 0 命中，悬停态另行审计同样 0 命中。
+
+### 变更
+
+- **对比度门禁**：`npm run check:contrast` 的文本令牌检查面从 2 个（base / container）扩展到 5 个（增加 elevated / spotlight / fill-secondary），深浅两套主题下四个文本令牌全部 ≥ 4.5:1；边框仍只在 base / container 上校验。
+
 ## [1.0.0-rc.1] — 2026-12-10
 
 ### 新增

@@ -258,7 +258,7 @@ export function ManagerPanel({ projects, onDispatched }: ManagerPanelProps) {
         </button>
       ) : null}
 
-      <div className="manager-messages" ref={messagesRef}>
+      <div className="manager-messages" ref={messagesRef} tabIndex={0}>
         {loading && messages.length === 0 ? (
           <div className="manager-loading"><Loader2 className="spin" aria-hidden="true" />{t('common.loading')}</div>
         ) : messages.length === 0 && proposals.length === 0 ? (

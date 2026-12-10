@@ -138,7 +138,7 @@ export function UpdateCard() {
         {available && info?.body ? (
           <div className="update-notes">
             <h3>{t('update.releaseNotes')}</h3>
-            <div className="update-notes-body">{info.body}</div>
+            <div className="update-notes-body" tabIndex={0}>{info.body}</div>
           </div>
         ) : null}
 

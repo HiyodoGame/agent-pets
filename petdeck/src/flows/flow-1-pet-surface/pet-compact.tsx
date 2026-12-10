@@ -265,6 +265,7 @@ export function CompactPet({ bridgeError = null }: { bridgeError?: string | null
         setMenu(null)
       }}
     >
+      <h1 className="visually-hidden">{t('pet.windowTitle')}</h1>
       <div className="pet-character-zone">
         <button
           ref={petButtonRef}

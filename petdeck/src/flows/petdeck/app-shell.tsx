@@ -118,7 +118,8 @@ function Shell({ appearance, onToggleAppearance, demo, onToggleDemo }: {
               <strong>{t(growth.titleKey)}</strong>
               <span>{t('growth.level', { level: growth.level })}</span>
             </div>
-            <span className={`app-presence${degraded ? ' is-offline' : ''}`} aria-label={connectionLabel} />
+            {/* Decorative: the title bar already announces the connection state (role="status"). */}
+            <span className={`app-presence${degraded ? ' is-offline' : ''}`} aria-hidden="true" />
           </div>
           <div className="app-preferences" aria-label={t('shell.preferences')}>
             <button type="button" aria-pressed={demo} onClick={onToggleDemo} className="app-preference-button">
@@ -126,7 +127,8 @@ function Shell({ appearance, onToggleAppearance, demo, onToggleDemo }: {
               <span>{t('shell.demoMode')}</span>
               <span className="app-preference-state">{demo ? t('shell.on') : t('shell.off')}</span>
             </button>
-            <button type="button" aria-label={t('shell.toggleAppearance')} aria-pressed={appearance === 'dark'} onClick={onToggleAppearance} className="app-preference-button">
+            {/* The visible text names the action ("switch to dark/light"), so it is the accessible name too. */}
+            <button type="button" onClick={onToggleAppearance} className="app-preference-button">
               {appearance === 'light' ? <Moon aria-hidden="true" /> : <Sun aria-hidden="true" />}
               <span>{appearance === 'light' ? t('shell.darkMode') : t('shell.lightMode')}</span>
             </button>

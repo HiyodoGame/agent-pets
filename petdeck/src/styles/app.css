@@ -1198,7 +1198,7 @@ input[type="checkbox"]:not(.pd-switch) {
 .console-back svg { inline-size: var(--pd-icon-sm); block-size: var(--pd-icon-sm); }
 .console-banner { margin: 0; padding: var(--pd-space-3) var(--pd-space-4); border: 0.0625rem solid var(--color-border-secondary); border-radius: var(--pd-radius-control); background: var(--color-bg-elevated); font-size: var(--font-size-sm); }
 .console-banner.error { border-color: var(--color-error-border); background: var(--color-error-bg); color: var(--color-error); }
-.console-banner.warn { border-color: var(--color-warning-border); background: var(--color-warning-bg); color: var(--color-text-primary); }
+.console-banner.warn { border-color: var(--color-warning-border); background: var(--color-warning-bg); color: var(--color-text); }
 .console-banner.warn > svg { inline-size: var(--pd-icon-sm); block-size: var(--pd-icon-sm); flex: none; color: var(--color-warning); }
 .interrupt-banner { display: flex; flex-wrap: wrap; align-items: center; gap: var(--pd-space-2); margin-block-end: var(--pd-space-3); }
 .interrupt-text { flex: 1 1 14rem; }
@@ -1213,7 +1213,7 @@ input[type="checkbox"]:not(.pd-switch) {
 .button.ghost { background: transparent; }
 .button.ghost:hover:not(:disabled) { background: var(--color-bg-elevated); }
 .button.danger { border-color: var(--color-error-border); background: var(--color-error-bg); color: var(--color-error); }
-.button.danger:hover:not(:disabled) { background: var(--color-error-bg-hover); }
+.button.danger:hover:not(:disabled) { background: var(--color-error-bg-hover); color: var(--color-error-hover); }
 .button.small { min-block-size: var(--pd-control-sm); padding-inline: var(--pd-space-3); font-size: var(--font-size-xs); }
 .icon-button { display: inline-grid; inline-size: 2rem; block-size: 2rem; flex: none; place-items: center; border: 0.0625rem solid transparent; border-radius: var(--pd-radius-control); background: transparent; color: var(--color-text-secondary); }
 .icon-button:hover { background: var(--color-bg-elevated); color: var(--color-text); }
@@ -1403,7 +1403,7 @@ input[type="checkbox"]:not(.pd-switch) {
 .observe-tag { padding: 0.125rem 0.5rem; border: 0.0625rem solid var(--color-border-secondary); border-radius: 999px; color: var(--color-text-tertiary); font-size: 0.6875rem; font-weight: 600; }
 .observed-head-actions { display: flex; gap: var(--pd-space-2); }
 .observed-strip { display: grid; grid-template-columns: repeat(auto-fill, minmax(15rem, 1fr)); gap: var(--pd-space-3); }
-.observed-card { display: flex; flex-direction: column; gap: var(--pd-space-1); padding: var(--pd-space-3); border: 0.0625rem solid var(--color-border-secondary); border-radius: var(--pd-radius-card); background: var(--color-bg-container); color: var(--color-text-primary); text-align: start; cursor: pointer; }
+.observed-card { display: flex; flex-direction: column; gap: var(--pd-space-1); padding: var(--pd-space-3); border: 0.0625rem solid var(--color-border-secondary); border-radius: var(--pd-radius-card); background: var(--color-bg-container); color: var(--color-text); text-align: start; cursor: pointer; }
 .observed-card:hover { border-color: var(--color-border); background: var(--color-bg-elevated); }
 .observed-card:focus-visible { outline: 0.125rem solid var(--color-primary); outline-offset: 0.125rem; }
 .observed-card-top { display: flex; align-items: center; gap: var(--pd-space-2); }
