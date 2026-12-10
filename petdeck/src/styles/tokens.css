@@ -50,7 +50,8 @@
   --token-color-text-on-primary: #fcfaf7;
   --token-color-text: #29242e;
   --token-color-text-secondary: #625a64;
-  --token-color-text-tertiary: #756b75;
+  /* Clears AA on the tinted row surfaces too (elevated / spotlight / fill-secondary). */
+  --token-color-text-tertiary: #70666f;
   --token-color-text-quaternary: #6f6670;
   --token-color-text-base: #29242e;
   --token-color-border: #8c8188;

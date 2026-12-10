@@ -254,7 +254,7 @@ export function TodayPage() {
               <div className="today-preview-body">
                 <section className="preview-block">
                   <h3>{t('console.today.prompt')}</h3>
-                  <p className="preview-prompt">{selected.prompt}</p>
+                  <p className="preview-prompt" tabIndex={0}>{selected.prompt}</p>
                 </section>
                 {selected.status === 'queued' ? <p className="console-banner">{t('console.task.queuedNotice')}</p> : null}
                 <section className="preview-block">

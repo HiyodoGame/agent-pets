@@ -1,5 +1,7 @@
-// Contrast gate for the two theme blocks in tokens.css. Text must reach WCAG AA
-// (4.5:1) on both surfaces; borders are UI components and need 3:1.
+// Contrast gate for the two theme blocks in tokens.css. Every text token must reach
+// WCAG AA (4.5:1) on the page surfaces and on the tinted row surfaces (hover,
+// selected and highlighted rows); borders are UI components and need 3:1 on the
+// two page surfaces.
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -30,7 +32,13 @@ function contrast(a, b) {
 
 const failures = []
 for (const [theme, block] of Object.entries(blocks)) {
-  const surfaces = { base: value(block, 'bg-base'), container: value(block, 'bg-container') }
+  const surfaces = {
+    base: value(block, 'bg-base'),
+    container: value(block, 'bg-container'),
+    elevated: value(block, 'bg-elevated'),
+    spotlight: value(block, 'bg-spotlight'),
+    'fill-secondary': value(block, 'fill-secondary'),
+  }
   for (const [surfaceName, surface] of Object.entries(surfaces)) {
     for (const token of ['text', 'text-secondary', 'text-tertiary', 'text-quaternary']) {
       const ratio = contrast(value(block, token), surface)
@@ -38,6 +46,7 @@ for (const [theme, block] of Object.entries(blocks)) {
       if (ratio < 4.5) failures.push(line)
       else console.log('ok  ' + line)
     }
+    if (surfaceName !== 'base' && surfaceName !== 'container') continue
     const border = contrast(value(block, 'border'), surface)
     const borderLine = `${theme}/border on ${surfaceName}: ${border.toFixed(2)}:1`
     if (border < 3) failures.push(borderLine)

@@ -127,3 +127,5 @@ cargo fmt --check --manifest-path src-tauri/Cargo.toml
 cargo test --manifest-path src-tauri/Cargo.toml
 npm run tauri:build -- --no-bundle
 ```
+
+`test:e2e` 除演示冒烟外还包含 axe-core 无障碍扫描（`e2e/a11y.spec.ts`）：演示控制台与桌宠窗口在深浅两套主题下各扫一遍，critical / serious 阻断，完整结果附在 `test-results/axe-<主题>.json`；检查项与证据见[无障碍检查表](../docs/无障碍检查表.md)。

@@ -418,7 +418,7 @@ export function MergePanel({
           <div><dt>{t('console.merge.branch')}</dt><dd>{currentPreview.branch}</dd></div>
           <div><dt>{t('console.merge.base')}</dt><dd>{currentPreview.base_branch}</dd></div>
           <div><dt>{t('console.merge.commits')}</dt><dd>{currentPreview.commits.length}</dd></div>
-          <div className="merge-diff"><dt>{t('console.merge.diff')}</dt><dd><pre>{currentPreview.diff_stat || '—'}</pre></dd></div>
+          <div className="merge-diff"><dt>{t('console.merge.diff')}</dt><dd><pre tabIndex={0}>{currentPreview.diff_stat || '—'}</pre></dd></div>
         </dl>
       ) : null}
       {blocked || conflicts.length > 0 ? (
@@ -426,7 +426,7 @@ export function MergePanel({
           <strong><TriangleAlert aria-hidden="true" />{t('console.merge.conflictTitle')}</strong>
           <p>{t('console.merge.conflictHint')}</p>
           {(conflicts.length > 0 ? conflicts : currentPreview?.conflicts ?? []).length > 0 ? (
-            <ul>{(conflicts.length > 0 ? conflicts : currentPreview?.conflicts ?? []).map((file) => <li key={file}>{file}</li>)}</ul>
+            <ul tabIndex={0}>{(conflicts.length > 0 ? conflicts : currentPreview?.conflicts ?? []).map((file) => <li key={file}>{file}</li>)}</ul>
           ) : null}
         </div>
       ) : null}

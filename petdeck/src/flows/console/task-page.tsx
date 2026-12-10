@@ -498,6 +498,11 @@ export function TaskPage() {
           <div
             ref={streamRef}
             className="task-stream"
+            // The event stream scrolls on its own and may hold no focusable rows,
+            // so it is a focusable region: keyboard users can scroll and page history.
+            tabIndex={0}
+            role="region"
+            aria-label={t('console.task.streamTitle')}
             onScroll={(event) => {
               const node = event.currentTarget
               const atBottom = node.scrollHeight - node.scrollTop - node.clientHeight < 80
@@ -545,11 +550,11 @@ export function TaskPage() {
         <aside className="task-meta-pane">
           <section className="panel-card">
             <header className="panel-card-head"><h2>{t('console.task.promptTitle')}</h2></header>
-            <p className="meta-prompt">{task.prompt}</p>
+            <p className="meta-prompt" tabIndex={0}>{task.prompt}</p>
           </section>
           <section className="panel-card">
             <header className="panel-card-head"><h2>{t('console.task.acceptanceTitle')}</h2></header>
-            <p className="meta-prompt">{task.acceptance?.trim() || t('console.task.acceptanceEmpty')}</p>
+            <p className="meta-prompt" tabIndex={0}>{task.acceptance?.trim() || t('console.task.acceptanceEmpty')}</p>
           </section>
           <ArtifactPanel taskId={task.id} artifacts={detail.artifacts} onChanged={() => refresh()} />
           <section className="panel-card">
@@ -605,7 +610,7 @@ const EventItem = memo(function EventItem({ event }: { event: RuntimeEvent }) {
     return (
       <article className="stream-item tool">
         <header><Wrench aria-hidden="true" />{t('console.event.tool')}<strong>{eventText(payload, 'name')}</strong></header>
-        <pre>{summarizeToolInput(payload.input)}</pre>
+        <pre tabIndex={0}>{summarizeToolInput(payload.input)}</pre>
       </article>
     )
   }
@@ -614,7 +619,7 @@ const EventItem = memo(function EventItem({ event }: { event: RuntimeEvent }) {
     return (
       <details className={`stream-item tool-result${payload.isError ? ' is-error' : ''}`}>
         <summary>{payload.isError ? t('console.event.toolFailed') : t('console.event.toolDone')}{content ? <span className="tool-result-preview">{content.slice(0, 120)}</span> : null}</summary>
-        <pre>{content}</pre>
+        <pre tabIndex={0}>{content}</pre>
       </details>
     )
   }

@@ -394,7 +394,7 @@ function ObservedSessionsDialog({ sessions, view, initialId, initialShowArchived
                     <Pencil aria-hidden="true" />{t('console.observe.handoffOpen')}
                   </button>
                 </div>
-                <div className="observed-transcript">
+                <div className="observed-transcript" tabIndex={0}>
                   {loading ? (
                     <p className="observed-empty"><Loader2 className="spin" aria-hidden="true" />{t('console.observe.loading')}</p>
                   ) : error ? (
