@@ -8,7 +8,8 @@ import os from 'node:os'
 import path from 'node:path'
 
 const TAIL_BYTES = 512 * 1024
-const MAX_PER_AGENT = 5
+const MAX_PER_AGENT = 50
+const STALE_MS = 60 * 60 * 1000
 
 export function readTail(file) {
   const st = fs.statSync(file)
@@ -40,7 +41,15 @@ export function latestFiles(root, match, limit = MAX_PER_AGENT, maxDepth = 5) {
     }
   }
   walk(root, 0)
-  return found.sort((a, b) => b.mtimeMs - a.mtimeMs).slice(0, limit)
+  return found.sort((a, b) => b.mtimeMs - a.mtimeMs || (a.file < b.file ? -1 : a.file > b.file ? 1 : 0)).slice(0, limit)
+}
+
+// Probe is shipped over stdin, so it cannot import shared.mjs; keep this tiny rule in sync.
+function settleStatus(status, updatedAt, now) {
+  if (status !== 'running' && status !== 'waiting' && status !== 'stuck') return status
+  const at = Number(updatedAt)
+  if (!Number.isFinite(at) || at <= 0) return status
+  return now - at > STALE_MS ? 'unknown' : status
 }
 
 export function parseClaudeLines(lines, mtimeMs = Date.now(), session = '') {
@@ -67,7 +76,9 @@ export function parseClaudeLines(lines, mtimeMs = Date.now(), session = '') {
         tokens.cacheRead += usage.cache_read_input_tokens ?? 0
       }
     } else if (j.type === 'user' && typeof j.message?.content === 'string') {
-      status = 'waiting'
+      // Ordinary user text only means the assistant is expected to answer, not that
+      // the user has a decision to make. Remote waiting requires explicit evidence.
+      status = 'running'
     } else if (j.type === 'result') {
       status = j.is_error ? 'stuck' : 'done'
     }
@@ -115,19 +126,20 @@ export function parseCodexLines(lines, mtimeMs = Date.now(), session = '') {
 
 export function collectRows(home = os.homedir()) {
   const rows = []
+  const now = Date.now()
   for (const { file, mtimeMs } of latestFiles(path.join(home, '.claude', 'projects'), (n) => n.endsWith('.jsonl'))) {
     try {
       const row = parseClaudeLines(readTail(file).split('\n'), mtimeMs, path.basename(file))
-      if (row) rows.push(row)
+      if (row) rows.push({ ...row, status: settleStatus(row.status, row.updatedAt, now) })
     } catch { /* skip unreadable session */ }
   }
   for (const { file, mtimeMs } of latestFiles(path.join(home, '.codex', 'sessions'), (n) => n.startsWith('rollout-') && n.endsWith('.jsonl'))) {
     try {
       const row = parseCodexLines(readTail(file).split('\n'), mtimeMs, path.basename(file))
-      if (row) rows.push(row)
+      if (row) rows.push({ ...row, status: settleStatus(row.status, row.updatedAt, now) })
     } catch { /* skip unreadable session */ }
   }
-  return rows.sort((a, b) => b.updatedAt - a.updatedAt)
+  return rows.sort((a, b) => b.updatedAt - a.updatedAt || (a.agent < b.agent ? -1 : a.agent > b.agent ? 1 : 0) || (a.session < b.session ? -1 : a.session > b.session ? 1 : 0))
 }
 
 function main() {

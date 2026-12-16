@@ -37,6 +37,8 @@ test('session presentation: attention and running precede history without reorde
     session({ id: 'stuck-1', status: 'stuck' }),
     session({ id: 'active-2', status: 'active' }),
     session({ id: 'archived-1', status: 'archived' }),
+    session({ id: 'unknown-1', status: 'unknown' }),
   ]
-  assert.deepEqual(prioritizeSessions(sessions).map((item) => item.id), ['waiting-1', 'stuck-1', 'active-1', 'active-2', 'done-1', 'archived-1'])
+  assert.deepEqual(prioritizeSessions(sessions).map((item) => item.id), ['waiting-1', 'stuck-1', 'active-1', 'active-2', 'done-1', 'unknown-1', 'archived-1'])
+  assert.equal(presentSession(session({ status: 'unknown' }), agents, projects).statusLabel, '状态未知')
 })

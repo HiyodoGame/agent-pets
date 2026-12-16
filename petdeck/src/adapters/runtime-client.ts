@@ -2,6 +2,7 @@
 // (server/bridge.mjs -> /api/runtime/*). The runtime is the new source of truth:
 // projects, tasks, runs and the durable per-task event stream.
 import { bridgeConfigSnapshot } from './bridge-client.ts'
+import type { AgentAsk, AgentNotify } from '../flows/shared/types'
 import { runtimeDemo } from './demo-mode.ts'
 import { demoRequest } from './demo-runtime.ts'
 
@@ -965,7 +966,7 @@ export async function cleanupRunTranscripts(days = 30): Promise<StorageCleanupRe
 
 // --- M5 W6: observe-only sessions (Cursor / DSH / Gemini / Kimi transcripts) --
 
-export type ObservedState = 'running' | 'idle' | 'error'
+export type ObservedState = 'running' | 'waiting' | 'done' | 'idle' | 'error' | 'unknown'
 
 export interface ObservedSession {
   agent: string
@@ -983,6 +984,9 @@ export interface ObservedSession {
   lastSeen: number | null
   path: string | null
   stale: boolean
+  /** Actual ask or explicit notification behind a waiting state. */
+  ask?: AgentAsk | null
+  notify?: AgentNotify | null
   tokens?: { input?: number; output?: number; cacheRead?: number } | null
 }
 
@@ -1033,4 +1037,3 @@ export async function getObservedTranscript(agent: string, session: string, limi
   const path = '/api/observe/sessions/' + encodeURIComponent(agent) + '/' + encodeURIComponent(session) + '/transcript?limit=' + limit
   return request<ObservedTranscript & { ok: true }>(path, {}, 15_000)
 }
-

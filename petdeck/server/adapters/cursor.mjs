@@ -6,7 +6,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { latestFiles, rethrowReadFault, safeJson } from './shared.mjs';
+import { latestFiles, rethrowReadFault, safeJson, settleStaleStatus, OBSERVE_ROW_LIMIT } from './shared.mjs';
 
 export const id = 'cursor';
 export const name = 'Cursor';
@@ -77,7 +77,7 @@ export function parseCursorTranscript(lines, { mtimeMs = Date.now(), now = Date.
   return { status, lastMessage: lastAssistant, firstUserMessage: firstUser };
 }
 
-/** Observe the newest top-level agent transcripts (cap 5). Subagent transcripts are
+/** Observe the newest top-level agent transcripts (shared row cap). Subagent transcripts are
  *  implementation details and are skipped. Missing root => [] (source simply absent). */
 export async function observe({ home = process.env.PETDECK_OBSERVE_HOME || os.homedir(), now = Date.now() } = {}) {
   const root = path.join(home, '.cursor', 'projects');
@@ -101,10 +101,11 @@ export async function observe({ home = process.env.PETDECK_OBSERVE_HOME || os.ho
     out.push({
       agent: id, source: 'cursor-transcript-jsonl', session,
       title: r.firstUserMessage, projectId: project, projectName: humanizeProject(project),
-      status: r.status, lastMessage: r.lastMessage.slice(0, 200), turn: '',
+      // 失败/中断的回合同样会过期：60 分钟无写入的 stuck 不再永久挂着待处理。
+      status: settleStaleStatus(r.status, st.mtimeMs, now), lastMessage: r.lastMessage.slice(0, 200), turn: '',
       path: f, updatedAt: st.mtimeMs,
     });
-    if (out.length >= 5) break;
+    if (out.length >= OBSERVE_ROW_LIMIT) break;
   }
   return out;
 }

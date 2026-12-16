@@ -60,7 +60,7 @@ test('poll: cold start seeds existing statuses without emitting notification eve
   const rows = [
     row('claude', 'running.jsonl', 'running'),
     row('claude', 'done.jsonl', 'done'),
-    row('claude', 'waiting.jsonl', 'waiting'),
+    { ...row('claude', 'waiting.jsonl', 'waiting'), ask: { toolUseId: 'ask-cold' } },
   ];
   const adapters = [{ id: 'claude', name: 'Claude', observe: () => Promise.resolve(rows), inject: () => Promise.resolve({ ok: true }) }];
   const app = createApp({ adapters, bus });
@@ -140,7 +140,9 @@ test('poll: each lifecycle transition emits exactly one pet event', async () => 
   let status = 'unknown';
   const adapters = [{
     id: 'claude', name: 'Claude',
-    observe: () => Promise.resolve([row('claude', 's1', status)]),
+    observe: () => Promise.resolve([status === 'waiting'
+      ? { ...row('claude', 's1', status), ask: { toolUseId: 'ask-turn-1', questions: [{ question: 'continue?' }] } }
+      : row('claude', 's1', status)]),
     inject: () => Promise.resolve({ ok: true }),
   }];
   const app = createApp({ adapters, bus });
@@ -153,6 +155,48 @@ test('poll: each lifecycle transition emits exactly one pet event', async () => 
   }
   assert.deepEqual(seen, ['started', 'decision', 'started', 'done', 'stuck']);
   app.closeAllConnections?.(); app.close();
+});
+
+test('poll: bare waiting and user text never become decisions; the same ask evidence notifies once', async () => {
+  const bus = createBus(100);
+  let rows = [row('claude', 's1', 'running', 'working')];
+  const adapters = [{ id: 'claude', name: 'Claude', observe: () => Promise.resolve(rows), inject: () => Promise.resolve({ ok: true }) }];
+  await withApp({ adapters, bus }, async ({ base, app }) => {
+    await app.poll();
+    // Ordinary user text / a bare waiting flag carry no ask or notify evidence.
+    rows = [row('claude', 's1', 'waiting', 'please refactor this')];
+    await app.poll();
+    let decisions = bus.snapshot().filter((e) => e.petType === 'decision');
+    assert.equal(decisions.length, 0, 'evidence-free waiting must not buzz as a decision');
+    let published = await (await fetch(`${base}/api/sessions`)).json();
+    assert.equal(published[0].status, 'unknown', 'the published row stays visible but neutral');
+
+    rows = [{ ...row('claude', 's1', 'waiting', 'which one?'), ask: { toolUseId: 'ask-A' } }];
+    await app.poll();
+    decisions = bus.snapshot().filter((e) => e.petType === 'decision');
+    assert.equal(decisions.length, 1, 'a real unanswered ask is a decision');
+
+    // The same ask disappears briefly and is re-observed: still the same question.
+    rows = [row('claude', 's1', 'running', 'working')];
+    await app.poll();
+    rows = [{ ...row('claude', 's1', 'waiting', 'which one?'), ask: { toolUseId: 'ask-A' } }];
+    await app.poll();
+    assert.equal(bus.snapshot().filter((e) => e.petType === 'decision').length, 1, 'one decision per ask evidence');
+
+    // A different unanswered ask is a new decision.
+    rows = [{ ...row('claude', 's1', 'waiting', 'and this one?'), ask: { toolUseId: 'ask-B' } }];
+    await app.poll();
+    assert.equal(bus.snapshot().filter((e) => e.petType === 'decision').length, 2, 'new ask evidence emits a new decision');
+
+    // Explicit notify is also evidence; repeating the identical notification does not re-fire.
+    rows = [{ ...row('codex', 's2', 'waiting', 'approve?'), notify: { message: '等待批准：shell', type: 'approval', at: 123 } }];
+    await app.poll();
+    rows = [row('codex', 's2', 'running', 'working')];
+    await app.poll();
+    rows = [{ ...row('codex', 's2', 'waiting', 'approve?'), notify: { message: '等待批准：shell', type: 'approval', at: 123 } }];
+    await app.poll();
+    assert.equal(bus.snapshot().filter((e) => e.petType === 'decision').length, 3, 'explicit notify emits once for the same evidence');
+  });
 });
 
 // --- oversized body: rejected fast AND the rest of the body is drained (keep-alive reusable) ---

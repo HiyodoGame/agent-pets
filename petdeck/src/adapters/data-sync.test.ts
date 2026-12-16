@@ -86,12 +86,12 @@ test('data-sync: freshness fields and timestamps pass through / derive from `now
   assert.equal(s.messages[0].timestamp, NOW);
 });
 
-test('data-sync: unknown observed statuses never pose as running — they map to waiting', () => {
+test('data-sync: unknown observed statuses stay neutral — never running or waiting for a decision', () => {
   const statuses = ['done', 'running', 'stuck', 'waiting', 'unknown', 'garbage', ''].map((status) =>
     observedToSessions([row({ status })], NOW)[0].status,
   );
-  // 修正后的映射：known 保留语义，任何未知值按 waiting 展示，绝不谎报 active。
-  assert.deepEqual(statuses, ['done', 'active', 'stuck', 'waiting', 'waiting', 'waiting', 'waiting']);
+  // Known 状态保留语义；显式 waiting 只来自适配器证据，任何未知值保持中性 unknown。
+  assert.deepEqual(statuses, ['done', 'active', 'stuck', 'waiting', 'unknown', 'unknown', 'unknown']);
 });
 
 // ---- 用量（成本 MVP）：观察行 tokens 透传到 Session ----

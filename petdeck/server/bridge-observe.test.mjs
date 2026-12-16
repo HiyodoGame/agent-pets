@@ -75,7 +75,7 @@ test('observe sessions: observe-only rows with mapped state, project and adapter
   assert.equal(session.session, 's1');
   assert.equal(session.title, '修复登录');
   assert.equal(session.project, 'Proj');
-  assert.equal(session.state, 'idle');
+  assert.equal(session.state, 'done');
   assert.equal(session.status, 'done');
   assert.equal(session.path, file);
   assert.equal(session.stale, false);

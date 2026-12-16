@@ -142,6 +142,7 @@ export function createApp({
   let lastGood = new Map();
   let sources = {};
   const lastStatus = new Map();
+  let lastDecisionKey = new Map();
   let statusBaselineReady = false;
   let inflight = 0;
   let pollInFlight = false;
@@ -150,6 +151,15 @@ export function createApp({
   const observeStats = new Map();
   let transcriptIndex = new Map();
   let managedSessionIds = new Set();
+
+  // Waiting is actionable only with evidence from the adapter: an unanswered ask
+  // or an explicit notify. Plain status flips and user prompts are not decisions.
+  function decisionEvidenceKey(r) {
+    if (r.status !== 'waiting') return '';
+    if (r.ask) return `ask:${r.ask.toolUseId ?? JSON.stringify(r.ask)}`;
+    if (r.notify) return `notify:${JSON.stringify(r.notify)}`;
+    return '';
+  }
 
   // Re-entrancy guard: a tick that arrives while the previous poll is still
   // observing is skipped (slow adapters must never stack up overlapping walks).
@@ -167,7 +177,10 @@ export function createApp({
       sources = res.sources;
       // Group by repository root and flush relay scratch dirs before anything is
       // published: the UI, the event bus and /api/sessions must see the same rows.
-      const rows = canonicalizeRows(res.sessions, { resolveRoot: resolveProjectRoot });
+      const observed = canonicalizeRows(res.sessions, { resolveRoot: resolveProjectRoot });
+      // A bare waiting flag without ask/notify has no evidence behind it; keep the
+      // row visible as unknown rather than letting it pose as attention everywhere.
+      const rows = observed.map((r) => r.status === 'waiting' && !decisionEvidenceKey(r) ? { ...r, status: 'unknown' } : r);
       trackObservePoll(observeStats, res.sources, rows, Date.now());
       managedSessionIds = new Set(
         (typeof runtime?.listTasks === 'function' ? runtime.listTasks() : [])
@@ -182,9 +195,19 @@ export function createApp({
         seenKeys.add(key);
         if (lastStatus.get(key) !== r.status) {
           lastStatus.set(key, r.status);
-          if (statusBaselineReady) {
-            const type = r.status === 'done' ? 'task_complete' : r.status === 'stuck' ? 'turn_aborted' : r.status === 'waiting' ? 'decision' : r.status === 'running' ? 'task_started' : 'status_unknown';
+          if (statusBaselineReady && r.status !== 'waiting') {
+            const type = r.status === 'done' ? 'task_complete' : r.status === 'stuck' ? 'turn_aborted' : r.status === 'running' ? 'task_started' : 'status_unknown';
             bus.emit({ agentId: r.agent, sessionId: r.session, type, petType: toPetEventType(type), payload: { session: { ...r } } });
+          }
+        }
+        if (r.status === 'waiting') {
+          const evidenceKey = decisionEvidenceKey(r);
+          // One decision per piece of evidence: a waiting→running→waiting flicker or a
+          // re-observed snapshot must not buzz the user again for the same question.
+          if (!evidenceKey || lastDecisionKey.get(key) === evidenceKey) continue;
+          lastDecisionKey.set(key, evidenceKey);
+          if (statusBaselineReady) {
+            bus.emit({ agentId: r.agent, sessionId: r.session, type: 'decision', petType: toPetEventType('decision'), payload: { session: { ...r } } });
           }
         }
       }
@@ -192,6 +215,7 @@ export function createApp({
       // Prune status memory to sessions still present this round; a session that
       // vanishes and later returns re-emits its status event instead of being silent.
       for (const key of lastStatus.keys()) if (!seenKeys.has(key)) lastStatus.delete(key);
+      for (const key of lastDecisionKey.keys()) if (!seenKeys.has(key)) lastDecisionKey.delete(key);
       const key = `${res.key}|${groupingKey}`;
       if (key !== sessionsKey) {
         sessionsKey = key;

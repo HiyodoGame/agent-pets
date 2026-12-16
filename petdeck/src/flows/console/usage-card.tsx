@@ -3,11 +3,7 @@ import { AlertTriangle, BarChart3, Loader2, RefreshCw } from 'lucide-react'
 import { getUsage, type UsageSummary } from '../../adapters/runtime-client.ts'
 import { t } from '../../i18n/index.ts'
 import { runtimeErrorText } from './runtime-error.ts'
-
-function money(value: number, reported: boolean): string {
-  if (!reported && value === 0) return '—'
-  return '$' + value.toFixed(value < 1 ? 3 : 2)
-}
+import { formatUsageCost } from './usage-format.ts'
 
 function count(value: number): string {
   return new Intl.NumberFormat().format(value)
@@ -51,7 +47,7 @@ export function UsageCard() {
       ) : usage ? (
         <div className="usage-body">
           <dl className="usage-totals">
-            <div><dt>{t('console.usage.cost')}</dt><dd>{money(usage.totals.costUsd, usage.costReported)}</dd></div>
+            <div><dt>{t('console.usage.cost')}</dt><dd>{formatUsageCost(usage.totals.costUsd, usage.costReported)}</dd></div>
             <div><dt>{t('console.usage.tokens')}</dt><dd>{count(usage.totals.tokensIn + usage.totals.tokensOut)}</dd></div>
             <div><dt>{t('console.usage.cache')}</dt><dd>{count(usage.totals.tokensCache)}</dd></div>
             <div><dt>{t('console.usage.runs')}</dt><dd>{count(usage.totals.runs)}</dd></div>
@@ -63,7 +59,7 @@ export function UsageCard() {
                 {usage.byAgent.map((row) => (
                   <tr key={row.agent}>
                     <td>{row.agent}</td>
-                    <td className="tabular-nums">{money(row.costUsd, row.costReported)}</td>
+                    <td className="tabular-nums">{formatUsageCost(row.costUsd, row.costReported)}</td>
                     <td className="tabular-nums">{count(row.tokensIn + row.tokensOut)}</td>
                     <td className="tabular-nums">{count(row.runs)}</td>
                   </tr>

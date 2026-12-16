@@ -12,6 +12,7 @@ import { formatRelative } from './format.ts'
 import { useFocusTrap } from './focus-trap.ts'
 import { runtimeErrorText } from './runtime-error.ts'
 import { ObservedHandoff } from './observe/handoff-composer.tsx'
+import { isRecentlyActiveObserved, observedStateLabel } from './observed-state.ts'
 import {
   isObservedArchived, loadObservedViewState, observedKey, renameObserved,
   saveObservedViewState, setObservedArchived, titleForObserved,
@@ -24,12 +25,6 @@ const NOTICE_MS = 8000
 
 function viewStorage(): Storage | null {
   try { return typeof localStorage === 'undefined' ? null : localStorage } catch { return null }
-}
-
-function stateLabel(state: ObservedSession['state']): string {
-  if (state === 'running') return t('console.observe.stateRunning')
-  if (state === 'error') return t('console.observe.stateError')
-  return t('console.observe.stateIdle')
 }
 
 function sessionTitle(session: ObservedSession): string {
@@ -138,11 +133,8 @@ export function ObservedSessionsPanel() {
   }
 
   const archivedCount = sessions.filter((session) => archivedFlag(session, view)).length
-  const recentlyActive = (session: ObservedSession) => session.state === 'running'
-    || session.state === 'error'
-    || (now > 0 && session.updatedAt !== null && now - session.updatedAt < 24 * 60 * 60_000)
   const visible = sessions
-    .filter((session) => !archivedFlag(session, view) && recentlyActive(session))
+    .filter((session) => !archivedFlag(session, view) && isRecentlyActiveObserved(session, now))
     .slice(0, VISIBLE)
 
   // Desktop pet / tray deep link: /today?observe=<session or agent:session>.
@@ -207,7 +199,7 @@ export function ObservedSessionsPanel() {
               <span className="observed-card-top">
                 <span className="observed-dot" data-state={session.state} aria-hidden="true" />
                 <span className="observed-agent">{session.agentName || session.agent}</span>
-                <span className="observed-state">{stateLabel(session.state)}</span>
+                <span className="observed-state">{observedStateLabel(session.state)}</span>
               </span>
               <strong className="observed-title">{shownTitle(session, view)}</strong>
               <span className="observed-meta">{sessionProject(session)} · {session.updatedAt ? formatRelative(session.updatedAt, locale) : t('console.observe.updated')}</span>

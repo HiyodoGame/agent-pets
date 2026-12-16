@@ -5,7 +5,7 @@ import type { AgentStatus, PetEvent } from '../shared/types'
 import { PetAvatar } from '../shared/pet-avatar'
 import { statusLabel } from '../shared/status-tokens'
 import { eventWatermark, newEventsAfter, routeDndArrivals, fmtCount, type EventWatermark } from '../shared/ui-logic'
-import { compactPetStatus, isRecentlyActive, petOverlayMode, shouldResetEventWatermark, summarizeSessions } from './pet-view'
+import { coalescePetNotifications, compactPetStatus, isRecentlyActive, petOverlayMode, shouldResetEventWatermark, summarizeSessions } from './pet-view'
 import { hidePet, getDnd, listenForDndChange, movePetBy, openMainPanel, persistPetPositionOnMove, quitPetDeck, savePetPosition, setDesktopDnd, setPetAlwaysOnTop, startPetDragging, updatePetWindowLayout, type PanelTarget } from '../../desktop/window'
 import { t } from '../../i18n/index.ts'
 import { useI18n } from '../../i18n/context.ts'
@@ -107,7 +107,9 @@ export function CompactPet({ bridgeError = null }: { bridgeError?: string | null
       ?? added.find((item) => item.type === 'done' || item.type === 'relay-ready')
       ?? added[0]
     eventArrived(behaviorEvent.type)
-    for (const item of added) {
+    // One OS toast per session and arrival batch; a waiting turn's repeated
+    // observations never re-notify, while newer turns still can.
+    for (const item of coalescePetNotifications(added)) {
       dispatchNotification(item, dnd).catch(() => setDesktopError(true))
     }
     if (!dnd) {

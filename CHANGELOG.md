@@ -1,8 +1,12 @@
 # Changelog
 
-本项目的全部重要变更记录于此。格式参考 Keep a Changelog；版本号遵循 SemVer（桌面端 0.x 阶段）。
+本项目的全部重要变更记录于此。格式参考 Keep a Changelog；版本号遵循 SemVer。当前最新 tag 是候选版 `1.0.0-rc.1`（不是正式 v1.0），stable 通道仍是 v0.2.0。
+
+> **版本状态（2026-12-15）**：`1.0.0-rc.1` 是发布候选，不是正式版。它于 2026-12-10 发布时 `prerelease=false`，2026-12-10 至 12-15 曾被当作 GitHub stable latest；2026-12-15 已将该 Release 改回 pre-release，`/releases/latest` 回到 v0.2.0。rc.1 安装包仍可从发布页手动下载，但其 `latest.json` 不再由 latest 通道提供；客户端没有显式 rc 通道。正式 v1.0 还需自用周与 B 级证据，见 [ROADMAP](docs/ROADMAP.md)。
 
 ## [未发布]
+
+以下为本轮尚未发布的工作区变更（**未提交、未推送、未发布**），**不在 rc.1 安装包内**；不 bump 版本，随下一版发布。其中新的 CI/发布规则只是本地文件，未触发 GitHub Actions。
 
 ### 新增
 
@@ -10,13 +14,19 @@
 
 ### 修复
 
+- **状态链、观察与通知一致性（P0）**：9 个观察适配器接入 `settleStaleStatus`，`running` / `waiting` / `stuck` 严格超过 60 分钟才降级为 `unknown`；Claude 普通 user 消息改为 `running`，DSH approval 作为 notify 证据；观察层统一六态，前端显示中性未知与等待标签，`waiting/stuck` 归入待处理且 `waiting` 不再被快照压成 `idle`。bridge 只在状态/证据变化时发事件并在进程内去重，首个 baseline 不发旧通知；会话上限改为 50 条，先纳入新会话再排序。桌宠只在同一批 `added` 内按 session 合并通知。边界：去重是进程内内存，重启后丢失；同回合跨 SSE 批次仍可能每批各发一条；未做真实重启 E2E。
+- **费用、迁移与并发（P0）**：费用未知保留 `null` 并显示 `—`，不再折算为 0；v5→v8 迁移改为单事务、成功后最后写 `user_version`，补新列存在性与损坏库自检；supervisor 每个 run 共享 `stopPromise`，并发 stop 复用同一 promise、`settleStop` 幂等并清理定时器；`confirmProposal` 的数据库写入加事务，`answerDecision` 使用状态 CAS，任务 accept/reject/merge/PR/cleanup/delete 等操作在任何 `await` 前取锁，`createPullRequest` 先取锁。边界：锁仅单进程，`syncPullRequest` 未纳入同一锁，部分文件清理仍不在 SQLite 事务内；共享测试 harness 尚未抽取。
 - **无障碍（axe serious/moderate）**：侧栏连接状态圆点不再在无角色的 `span` 上使用 `aria-label`（标题栏已有 `role="status"` 播报同一状态）；外观切换按钮的可访问名称改为可见文案「深色外观 / 浅色外观」，并去掉与动作语义冲突的 `aria-pressed`；任务事件流改为可聚焦区域（`tabIndex=0` + `role="region"` + 名称），任务说明、验收标准、工具输入/输出、合并 diff、冲突列表、更新说明、经理消息、观察转录、今日预览等滚动区在溢出时可用键盘聚焦；浅色主题 `text-tertiary` 由 `#756b75` 调整为 `#70666f`，在悬停 / 选中 / 高亮行（elevated / spotlight / fill-secondary）上达到 AA（此前 4.23–4.42:1）；危险按钮悬停态文字改用 `error-hover`（令牌对比度 4.00 → 5.42:1）；桌宠窗口补隐藏 `h1`；顺带修正两处引用未定义 `--color-text-primary` 的失效声明。修复前扫描命中 4 条 serious + 1 条 moderate，修复后 13 个状态 × 深浅两套主题 0 命中，悬停态另行审计同样 0 命中。
 
 ### 变更
 
+- **CI 与发布门禁（仅本地，未生效）**：`ci.yml` 加同 ref concurrency、30 分钟超时、npm/Playwright 缓存及 E2E/axe；`desktop.yml` 加 concurrency、45 分钟超时、Rust 缓存，PR 路径收窄到 15 个锚点；`release.yml` 的 tag 推送先由 gate 等**同一提交 SHA** 的 CI 与 Desktop CI 全绿（最长 45 分钟，缺跑宽限 3 分钟，已完成 run 有失败或超时则阻断），质量门新增 Playwright 安装与 `npm run test:e2e`（Chromium 演示模式 smoke + axe，不是真实 Tauri E2E），dispatch 干跑跳过 gate 且不写 Release。只有本地静态/PyYAML/mock 场景与 `release:check` 正反例验证，未提交、未推送、未在真实 GitHub runner 触发。
+- **候选发布制品拆分（仅本地，未生效）**：候选版只生成/上传 `rc.json` 并使用 `--prerelease`，稳定版只生成/上传 `latest.json` 且不得为 pre-release；只创建/更新 draft，由人工 publish；同 tag 已有公开 Release 时拒绝覆盖资产。客户端仍无显式 rc/staging 更新通道，`rc.json` 只是发布资产，当前测试者需手动下载 rc.1；现有 rc.1 的历史 `latest.json` 资产保留但不再由 latest 端点提供。
 - **对比度门禁**：`npm run check:contrast` 的文本令牌检查面从 2 个（base / container）扩展到 5 个（增加 elevated / spotlight / fill-secondary），深浅两套主题下四个文本令牌全部 ≥ 4.5:1；边框仍只在 base / container 上校验。
 
 ## [1.0.0-rc.1] — 2026-12-10
+
+> 候选版（pre-release），不是正式 v1.0。本段记录的是该 tag（4c81b01）构建的安装包；12-01 批次 19 项功能已包含在内，证据仅为自动化/演示。
 
 ### 新增
 
@@ -205,7 +215,9 @@
 - Tauri 2 桌面壳：bridge 子进程托管（崩溃重启）、Node ≥24 检测、随机 token + 动态端口、NSIS 打包（含 WebView2 bootstrapper）。
 - 质量：约 290 单测、oxlint 0 告警、tsc --noEmit、GitHub Actions CI。
 
-[Unreleased]: https://github.com/HiyodoGame/agent-pets/compare/v0.1.3...HEAD
+[未发布]: https://github.com/HiyodoGame/agent-pets/compare/v1.0.0-rc.1...HEAD
+[1.0.0-rc.1]: https://github.com/HiyodoGame/agent-pets/releases/tag/v1.0.0-rc.1
+[0.2.0]: https://github.com/HiyodoGame/agent-pets/releases/tag/v0.2.0
 [0.1.3]: https://github.com/HiyodoGame/agent-pets/releases/tag/v0.1.3
 [0.1.2]: https://github.com/HiyodoGame/agent-pets/releases/tag/v0.1.2
 [0.1.1]: https://github.com/HiyodoGame/agent-pets/releases/tag/v0.1.1

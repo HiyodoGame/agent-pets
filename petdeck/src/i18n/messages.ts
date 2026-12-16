@@ -30,6 +30,7 @@ export const zh = {
   'status.active': '运行中',
   'status.waiting': '等拍板',
   'status.archived': '已归档',
+  'status.unknown': '状态未知',
 
   // capability / form
   'capability.full': '观察+接力',
@@ -1012,6 +1013,9 @@ export const zh = {
   'console.observe.stateRunning': '进行中',
   'console.observe.stateIdle': '空闲',
   'console.observe.stateError': '异常',
+  'console.observe.stateWaiting': '等待你处理',
+  'console.observe.stateDone': '已完成',
+  'console.observe.stateUnknown': '状态未知',
   'console.observe.untitled': '未命名会话',
   'console.observe.noProject': '未知项目',
   'console.observe.transcriptTitle': '观察会话转录',
@@ -1110,6 +1114,7 @@ export const en: Record<MessageKey, string> = {
   'status.active': 'Running',
   'status.waiting': 'Needs decision',
   'status.archived': 'Archived',
+  'status.unknown': 'Unknown',
 
   'capability.full': 'Observe + relay',
   'capability.observe': 'Observe only',
@@ -2076,6 +2081,9 @@ export const en: Record<MessageKey, string> = {
   'console.observe.stateRunning': 'Running',
   'console.observe.stateIdle': 'Idle',
   'console.observe.stateError': 'Error',
+  'console.observe.stateWaiting': 'Waiting for you',
+  'console.observe.stateDone': 'Done',
+  'console.observe.stateUnknown': 'Unknown',
   'console.observe.untitled': 'Untitled session',
   'console.observe.noProject': 'Unknown project',
   'console.observe.transcriptTitle': 'Observed transcript',

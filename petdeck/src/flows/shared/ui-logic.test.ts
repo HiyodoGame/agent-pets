@@ -145,7 +145,7 @@ test('rate-limit state: countdown reaches a stable manual-retry state', () => {
   assert.equal(rateLimitPhase(0), 'ready');
 });
 
-// ---- Task 5: 状态映射 —— unknown / 未识别状态绝不冒充 active（运行中） ----
+// ---- Task 5: 状态映射 —— unknown / 未识别状态保持中性，不冒充运行中或等待拍板 ----
 
 test('session status: known adapter statuses map to their session status', () => {
   assert.equal(mapSessionStatus('running'), 'active');
@@ -154,13 +154,13 @@ test('session status: known adapter statuses map to their session status', () =>
   assert.equal(mapSessionStatus('waiting'), 'waiting');
 });
 
-test('session status: unknown maps to waiting, never active', () => {
-  assert.equal(mapSessionStatus('unknown'), 'waiting');
+test('session status: unknown stays neutral, never active or waiting', () => {
+  assert.equal(mapSessionStatus('unknown'), 'unknown');
 });
 
-test('session status: unrecognized raw statuses fall back to waiting, not active', () => {
-  assert.equal(mapSessionStatus(''), 'waiting');
-  assert.equal(mapSessionStatus('busy-doing-what'), 'waiting');
+test('session status: unrecognized raw statuses fall back to neutral unknown', () => {
+  assert.equal(mapSessionStatus(''), 'unknown');
+  assert.equal(mapSessionStatus('busy-doing-what'), 'unknown');
 });
 
 // ---- Task 5: 水位线 —— 列表满 50 条被截断时仍能识别新事件 ----

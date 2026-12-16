@@ -17,7 +17,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { basenameAny, latestFiles, rethrowReadFault, tailLines, safeJson, mtimeOf, settleRunningStatus } from './shared.mjs';
+import { basenameAny, latestFiles, rethrowReadFault, tailLines, safeJson, mtimeOf, settleStaleStatus, OBSERVE_ROW_LIMIT } from './shared.mjs';
 
 export const id = 'kimi-code';
 export const name = 'Kimi Code';
@@ -91,7 +91,7 @@ export function parseKimi(lines, _now = Date.now()) {
 
 /** v2 store: read the newest state.json files, then each session's wire tail. */
 function observeV2(root, now = Date.now()) {
-  const files = latestFiles(path.join(root, 'sessions'), (n) => n === 'state.json', 5);
+  const files = latestFiles(path.join(root, 'sessions'), (n) => n === 'state.json', OBSERVE_ROW_LIMIT);
   const out = [];
   for (const f of files) {
     let state;
@@ -119,12 +119,12 @@ function observeV2(root, now = Date.now()) {
     out.push({
       agent: id, source: 'kimi-code-wire', session: state.id || path.basename(dir),
       title: title.slice(0, 200),
-      status: settleRunningStatus(r.status, updatedAt, now),
+      status: settleStaleStatus(r.status, updatedAt, now),
       lastMessage: r.lastMessage.slice(0, 200), turn: '',
       cwd, projectId: projectDir, projectName: cwd ? basenameAny(cwd) : slug,
       tokens: r.tokens, path: fs.existsSync(wire) ? wire : f, updatedAt: updatedAt || null,
     });
-    if (out.length >= 5) break;
+    if (out.length >= OBSERVE_ROW_LIMIT) break;
   }
   return out;
 }
@@ -132,7 +132,7 @@ function observeV2(root, now = Date.now()) {
 /** v1 store (pre-migration): ~/.kimi/sessions/<hash>/<uuid>/context.jsonl. */
 function observeLegacy(home, now) {
   const dir = path.join(home, '.kimi', 'sessions');
-  const files = latestFiles(dir, (n) => n === 'context.jsonl', 5);
+  const files = latestFiles(dir, (n) => n === 'context.jsonl', OBSERVE_ROW_LIMIT);
   const out = [];
   for (const f of files) {
     let text, st;
@@ -140,12 +140,12 @@ function observeLegacy(home, now) {
     const r = parseKimi(text.split('\n'), now);
     if (r.status === 'unknown' && !r.lastMessage) continue;
     const project = path.basename(path.dirname(path.dirname(f)));
-    out.push({ agent: id, source: 'kimi-jsonl', session: path.basename(path.dirname(f)), title: r.title.slice(0, 200), projectId: project, projectName: project, status: settleRunningStatus(r.status, st.mtimeMs, now), lastMessage: r.lastMessage.slice(0, 200), turn: '', tokens: { total: r.tokens }, path: f, updatedAt: st.mtimeMs });
+    out.push({ agent: id, source: 'kimi-jsonl', session: path.basename(path.dirname(f)), title: r.title.slice(0, 200), projectId: project, projectName: project, status: settleStaleStatus(r.status, st.mtimeMs, now), lastMessage: r.lastMessage.slice(0, 200), turn: '', tokens: { total: r.tokens }, path: f, updatedAt: st.mtimeMs });
   }
   return out;
 }
 
-/** Observe newest sessions (cap 5). v2 store first, legacy v1 store as fallback. */
+/** Observe newest sessions (shared row cap). v2 store first, legacy v1 store as fallback. */
 export async function observe({ home = process.env.PETDECK_OBSERVE_HOME || os.homedir(), now = Date.now() } = {}) {
   const v2 = path.join(home, '.kimi-code');
   if (fs.existsSync(path.join(v2, 'session_index.jsonl')) || fs.existsSync(path.join(v2, 'sessions'))) {

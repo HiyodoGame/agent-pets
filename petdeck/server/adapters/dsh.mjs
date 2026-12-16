@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
-import { latestFiles, rethrowReadFault } from './shared.mjs';
+import { latestFiles, rethrowReadFault, settleStaleStatus, OBSERVE_ROW_LIMIT } from './shared.mjs';
 
 export const id = 'dsh';
 export const name = 'DeepSeek Harness';
@@ -56,6 +56,7 @@ export function decodeDshEvents(buf) {
 export function parseDshEvents(events, _now = Date.now()) {
   let status = 'unknown', lastMessage = '', title = '', turn = '', session = '', cwd = '';
   let pendingApproval = false;
+  let approval = null;
   for (const e of events) {
     const t = e?.type;
     if (t === 'session/title') title = e.data?.title ?? title;
@@ -67,21 +68,21 @@ export function parseDshEvents(events, _now = Date.now()) {
       const kind = e.data?.reason?.kind;
       status = kind === 'completed' ? 'done' : (kind === 'interrupted' ? 'stuck' : 'unknown');
     }
-    else if (t === 'approval/asked') pendingApproval = true;
-    else if (t === 'approval/decided') pendingApproval = false;
+    else if (t === 'approval/asked') { pendingApproval = true; approval = { id: String(e.data?.id ?? ''), toolName: String(e.data?.toolName ?? '') }; }
+    else if (t === 'approval/decided') { pendingApproval = false; approval = null; }
     else if (t === 'assistant/message') {
       const c = e.data?.message?.content;
       if (Array.isArray(c)) { const txt = c.find((x) => x.type === 'text'); if (txt?.text) lastMessage = txt.text; }
     }
   }
   if (pendingApproval) status = 'waiting';
-  return { status, lastMessage, title, turn, session, cwd };
+  return { status, lastMessage, title, turn, session, cwd, approval: pendingApproval ? approval : null };
 }
 
-/** Observe newest sessions (cap 5). Injectable home for tests. Throws on real faults. */
+/** Observe newest sessions (shared row cap). Injectable home for tests. Throws on real faults. */
 export async function observe({ home = process.env.PETDECK_OBSERVE_HOME || os.homedir(), now = Date.now() } = {}) {
   const dir = path.join(home, '.dsh', 'sessions');
-  const files = latestFiles(dir, (n) => n === 'session.v4.jsonl.zstd', 5);
+  const files = latestFiles(dir, (n) => n === 'session.v4.jsonl.zstd', OBSERVE_ROW_LIMIT);
   const out = [];
   for (const f of files) {
     let buf, st;
@@ -92,7 +93,12 @@ export async function observe({ home = process.env.PETDECK_OBSERVE_HOME || os.ho
     catch { continue; } // 单文件损坏只跳过该会话，不让整个适配器故障（freshness 契约保留）
     const r = parseDshEvents(events, now);
     if (r.status === 'unknown' && !r.lastMessage && !r.title) continue;
-    out.push({ agent: id, source: 'dsh-zstd', session: r.session || path.basename(path.dirname(f)), title: r.title, status: r.status, lastMessage: r.lastMessage.slice(0, 200), turn: r.turn, cwd: r.cwd, path: f, updatedAt: st.mtimeMs });
+    // approval/asked 是 dsh 的真实等待证据；桥接层只认带证据的 waiting。
+    const status = settleStaleStatus(r.status, st.mtimeMs, now);
+    const notify = status === 'waiting' && r.approval
+      ? { message: `等待批准：${r.approval.toolName || '工具调用'}`, type: 'approval', at: st.mtimeMs }
+      : undefined;
+    out.push({ agent: id, source: 'dsh-zstd', session: r.session || path.basename(path.dirname(f)), title: r.title, status, lastMessage: r.lastMessage.slice(0, 200), turn: r.turn, cwd: r.cwd, path: f, updatedAt: st.mtimeMs, notify });
   }
   return out;
 }

@@ -25,13 +25,16 @@ export function clampLimit(value, fallback = OBSERVE_LIMIT_DEFAULT, max = OBSERV
   return Math.max(1, Math.min(max, Math.floor(n)));
 }
 
-/** Adapter status vocabulary (done/running/stuck/waiting/unknown) -> the three UI
- *  states the console understands. waiting is idle: the turn is parked on a human,
- *  not failing; the raw status still travels alongside for detail views. */
+/** Adapter status vocabulary -> the observe UI vocabulary. Keep waiting distinct
+ *  from idle: a real ask/notify needs a human, while unknown/done/idle must not
+ *  pose as attention. The raw status still travels alongside for detail views. */
 export function mapObserveState(status) {
   if (status === 'running') return 'running';
+  if (status === 'waiting') return 'waiting';
+  if (status === 'done') return 'done';
+  if (status === 'idle') return 'idle';
   if (status === 'stuck' || status === 'error' || status === 'failed') return 'error';
-  return 'idle';
+  return 'unknown';
 }
 
 export function observeProjectName(row) {
@@ -215,7 +218,12 @@ export function buildObserveSnapshot({
   const nameOf = new Map(adapters.map((adapter) => [adapter.id, adapter.name ?? adapter.id]));
   const rows = sessions
     .filter((row) => row && !managedSessionIds.has(row.session))
-    .map((row) => ({
+    .map((row) => {
+      // Direct snapshot callers must not be able to turn a bare waiting flag into
+      // attention: only an actual ask or explicit notification is evidence.
+      const waiting = row.status === 'waiting' && (Boolean(row.ask) || Boolean(row.notify));
+      const status = waiting ? 'waiting' : row.status === 'waiting' ? 'unknown' : (row.status ?? 'unknown');
+      return {
       agent: row.agent,
       agentName: nameOf.get(row.agent) ?? row.agent,
       session: row.session,
@@ -223,8 +231,8 @@ export function buildObserveSnapshot({
       project: observeProjectName(row),
       cwd: row.cwd ?? '',
       host: row.host ?? '',
-      status: row.status ?? 'unknown',
-      state: mapObserveState(row.status),
+      status,
+      state: mapObserveState(status),
       lastMessage: row.lastMessage ?? '',
       updatedAt: Number(row.updatedAt) || null,
       lastSeen: Number(row.lastSeen) || null,
@@ -233,7 +241,8 @@ export function buildObserveSnapshot({
       tokens: row.tokens ?? null,
       ask: row.ask ?? null,
       notify: row.notify ?? null,
-    }))
+      };
+    })
     .sort((a, b) => (b.updatedAt ?? b.lastSeen ?? 0) - (a.updatedAt ?? a.lastSeen ?? 0)
       || (a.agent < b.agent ? -1 : a.agent > b.agent ? 1 : 0)
       || (a.session < b.session ? -1 : a.session > b.session ? 1 : 0));

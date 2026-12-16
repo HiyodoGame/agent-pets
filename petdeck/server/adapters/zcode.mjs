@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { safeJson } from './shared.mjs';
+import { safeJson, settleStaleStatus, OBSERVE_ROW_LIMIT } from './shared.mjs';
 
 export const id = 'zcode';
 export const name = 'zcode';
@@ -30,7 +30,8 @@ export function mapZcodeSession(s, now = Date.now()) {
   if (s.last_outcome === 'completed') status = 'done';
   else if (s.last_outcome === 'interrupted') status = 'stuck';
   else if (s.last_outcome == null && typeof s.time_updated === 'number' && now - s.time_updated < RUNNING_FRESH_MS) status = 'running';
-  return status;
+  // running 仍用 2 分钟新鲜度兜底；已报错/中断的回合给 60 分钟静默期后降为 unknown。
+  return settleStaleStatus(status, s.time_updated, now);
 }
 
 async function copyDbToTemp(srcDir, tmpBase = os.tmpdir()) {
@@ -42,7 +43,7 @@ async function copyDbToTemp(srcDir, tmpBase = os.tmpdir()) {
   return path.join(dst, 'db.sqlite');
 }
 
-/** Observe top-level (non-subagent, not deleted) sessions, newest first, cap 5. */
+/** Observe top-level (non-subagent, not deleted) sessions, newest first (shared row cap). */
 export async function observe({ home = process.env.PETDECK_OBSERVE_HOME || os.homedir(), now = Date.now(), opener = (f) => new DatabaseSync(f) } = {}) {
   const dbDir = path.join(home, '.zcode', 'cli', 'db');
   fs.accessSync(dbDir); // throws ENOENT = real fault (freshness keeps stale)
@@ -52,7 +53,7 @@ export async function observe({ home = process.env.PETDECK_OBSERVE_HOME || os.ho
   try {
     db = opener(copy);
     const sessions = db.prepare(`SELECT id, title, directory, time_updated, last_outcome FROM session
-      WHERE time_deleted IS NULL AND parent_id IS NULL ORDER BY time_updated DESC LIMIT 5`).all();
+      WHERE time_deleted IS NULL AND parent_id IS NULL ORDER BY time_updated DESC LIMIT ${OBSERVE_ROW_LIMIT}`).all();
     const usageStmt = db.prepare(`SELECT
       COALESCE(SUM(input_tokens),0) AS input, COALESCE(SUM(output_tokens),0) AS output,
       COALESCE(SUM(cache_read_input_tokens),0) AS cacheRead

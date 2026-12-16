@@ -11,8 +11,199 @@ permissions:
   contents: write
 
 jobs:
+  # A tag release may only be built from a commit whose CI (typecheck, unit tests,
+  # build, contrast, Playwright UI smoke + axe) and Desktop CI (Rust, NSIS build and
+  # silent-install smoke) are green. Both workflows also run on v* tag pushes.
+  # This job waits for queued runs, accepts a later green rerun on the same SHA,
+  # and fails with a clear message on failure, missing runs or timeout.
+  gate:
+    if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - name: Wait for CI and Desktop CI to succeed on the tagged commit
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_SHA: ${{ github.sha }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          GATE_TIMEOUT_MINUTES: '45'
+          GATE_POLL_SECONDS: '20'
+          GATE_MISSING_GRACE_SECONDS: '180'
+          GATE_CLI_ERROR_GRACE_SECONDS: '120'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+
+          $repo = $env:GITHUB_REPOSITORY
+          $sha = $env:TARGET_SHA
+          $timeoutSeconds = [double]$env:GATE_TIMEOUT_MINUTES * 60
+          $pollSeconds = [double]$env:GATE_POLL_SECONDS
+          $missingGraceSeconds = [double]$env:GATE_MISSING_GRACE_SECONDS
+          $cliGraceSeconds = [double]$env:GATE_CLI_ERROR_GRACE_SECONDS
+          $workflows = [ordered]@{ 'CI' = 'ci.yml'; 'Desktop CI' = 'desktop.yml' }
+
+          if (-not $repo -or -not $sha) { throw 'release gate: GITHUB_REPOSITORY and TARGET_SHA are required' }
+
+          function Get-WorkflowRuns {
+            param([string]$WorkflowFile, [string]$Commit)
+            # gh run list exits non-zero when the query fails. Capture both streams so the
+            # diagnostic survives; the caller retries a failed query until its grace expires.
+            $lines = & gh run list --repo $repo --workflow $WorkflowFile --commit $Commit --limit 100 --json 'databaseId,status,conclusion,url,attempt,headSha,workflowName,createdAt' 2>&1
+            $code = $LASTEXITCODE
+            $text = ((@($lines | ForEach-Object { "$_" })) -join ' ').Trim()
+            if ($code -ne 0) { throw "gh run list for $WorkflowFile exited $code`: $text" }
+            if (-not $text) { return @() }
+            $parsed = $text | ConvertFrom-Json
+            if ($null -eq $parsed) { return @() }
+            $items = @($parsed)
+            # Re-check headSha locally: a run for another commit must never satisfy the gate.
+            return @($items | Where-Object { $_.headSha -ieq $Commit })
+          }
+
+          function Get-RunState {
+            param($Runs)
+            $list = @($Runs)
+            if (@($list | Where-Object { $_.status -eq 'completed' -and $_.conclusion -eq 'success' }).Count -gt 0) { return 'success' }
+            if (@($list | Where-Object { $_.status -ne 'completed' }).Count -gt 0) { return 'pending' }
+            if ($list.Count -gt 0) { return 'failed' }
+            return 'missing'
+          }
+
+          function Format-Runs {
+            param($Runs)
+            $list = @($Runs)
+            if ($list.Count -eq 0) { return '(no runs found for this commit)' }
+            return ((@($list | ForEach-Object { "#$($_.databaseId) status=$($_.status) conclusion=$($_.conclusion) attempt=$($_.attempt) $($_.url)" })) -join '; ')
+          }
+
+          $started = [DateTimeOffset]::UtcNow
+          $missingSince = @{}
+          $cliErrorSince = $null
+          $lastCliError = ''
+
+          while ($true) {
+            $now = [DateTimeOffset]::UtcNow
+            $elapsed = ($now - $started).TotalSeconds
+            $runsByWorkflow = @{}
+            $queryError = $null
+            try {
+              foreach ($label in $workflows.Keys) {
+                $runsByWorkflow[$label] = @(Get-WorkflowRuns -WorkflowFile $workflows[$label] -Commit $sha)
+              }
+              $cliErrorSince = $null
+            } catch {
+              $queryError = $_.Exception.Message
+              $lastCliError = $queryError
+              if ($null -eq $cliErrorSince) { $cliErrorSince = $now }
+            }
+
+            if ($queryError) {
+              Write-Host "release gate: cannot query workflow runs yet: $queryError"
+              if (($now - $cliErrorSince).TotalSeconds -ge $cliGraceSeconds) {
+                Write-Host "release gate: FAILED - could not query GitHub Actions runs for commit $sha for $([int]($now - $cliErrorSince).TotalSeconds)s."
+                Write-Host "Last error: $lastCliError"
+                Write-Host 'Check that this job may read Actions runs and that the GitHub CLI is authenticated, then re-run the failed gate job.'
+                exit 1
+              }
+            } else {
+              $states = [ordered]@{}
+              foreach ($label in $workflows.Keys) {
+                $state = Get-RunState -Runs $runsByWorkflow[$label]
+                $states[$label] = $state
+                if ($state -eq 'missing') {
+                  if (-not $missingSince.ContainsKey($label)) { $missingSince[$label] = $now }
+                } else {
+                  $missingSince.Remove($label)
+                }
+              }
+
+              $allGreen = $true
+              $failed = @()
+              $missingExpired = @()
+              foreach ($label in $workflows.Keys) {
+                if ($states[$label] -ne 'success') { $allGreen = $false }
+                if ($states[$label] -eq 'failed') { $failed += $label }
+                if ($states[$label] -eq 'missing' -and (($now - $missingSince[$label]).TotalSeconds -ge $missingGraceSeconds)) { $missingExpired += $label }
+              }
+
+              if ($allGreen) {
+                Write-Host "release gate passed: CI and Desktop CI are green for commit $sha"
+                foreach ($label in $workflows.Keys) {
+                  $green = @($runsByWorkflow[$label] | Where-Object { $_.status -eq 'completed' -and $_.conclusion -eq 'success' })
+                  Write-Host ("  {0}: {1}" -f $label, (Format-Runs -Runs $green))
+                }
+                exit 0
+              }
+
+              if ($failed.Count -gt 0) {
+                Write-Host "release gate: FAILED - required checks are not green for commit $sha"
+                foreach ($label in $workflows.Keys) {
+                  Write-Host ("  {0}: {1} - {2}" -f $label, $states[$label], (Format-Runs -Runs $runsByWorkflow[$label]))
+                }
+                Write-Host "A gated release needs a successful CI and Desktop CI run for this exact commit. Fix the failure, then rerun the failed run(s) with 'gh run rerun <run-id> --failed --repo $repo' (same commit) until they are green, and re-run this Release job. A new commit requires a new tag."
+                exit 1
+              }
+
+              if ($missingExpired.Count -gt 0) {
+                Write-Host "release gate: FAILED - no workflow run was registered for commit $sha within $([int]$missingGraceSeconds)s: $($missingExpired -join ', ')"
+                foreach ($label in $workflows.Keys) {
+                  Write-Host ("  {0}: {1} - {2}" -f $label, $states[$label], (Format-Runs -Runs $runsByWorkflow[$label]))
+                }
+                Write-Host "Both workflows run on v* tag pushes. Check that Actions are enabled and that the workflow exists on the tag, or start a run on the same tag with 'gh workflow run ci.yml --ref $env:RELEASE_TAG' or 'gh workflow run desktop.yml --ref $env:RELEASE_TAG', then re-run this gate job."
+                exit 1
+              }
+
+              if ($elapsed -ge $timeoutSeconds) {
+                Write-Host "release gate: FAILED - timed out after $([int]$elapsed)s waiting for CI and Desktop CI to succeed for commit $sha"
+                foreach ($label in $workflows.Keys) {
+                  Write-Host ("  {0}: {1} - {2}" -f $label, $states[$label], (Format-Runs -Runs $runsByWorkflow[$label]))
+                }
+                Write-Host 'Wait for the runs to become green, then re-run this gate job (Re-run failed jobs). Do not publish from a commit whose required checks are pending or failed.'
+                exit 1
+              }
+
+              Write-Host "release gate: waiting ($([int]$elapsed)s elapsed) for green checks on $sha"
+              foreach ($label in $workflows.Keys) {
+                if ($states[$label] -eq 'success') {
+                  Write-Host ("  {0}: success" -f $label)
+                } elseif ($states[$label] -eq 'pending') {
+                  Write-Host ("  {0}: pending - {1}" -f $label, (Format-Runs -Runs $runsByWorkflow[$label]))
+                } elseif ($states[$label] -eq 'missing') {
+                  Write-Host ("  {0}: no run registered yet" -f $label)
+                }
+              }
+            }
+
+            if ($elapsed -ge $timeoutSeconds) {
+              # Persistent query failure, or a race just past the deadline.
+              Write-Host "release gate: FAILED - timed out after $([int]$elapsed)s waiting for CI and Desktop CI on commit $sha"
+              if ($queryError) {
+                Write-Host "Last query error: $lastCliError"
+              } else {
+                foreach ($label in $workflows.Keys) {
+                  Write-Host ("  {0}: {1} - {2}" -f $label, (Get-RunState -Runs $runsByWorkflow[$label]), (Format-Runs -Runs $runsByWorkflow[$label]))
+                }
+              }
+              Write-Host 'Wait for the runs to become green, then re-run this gate job. Do not publish from a commit whose required checks are not green.'
+              exit 1
+            }
+
+            $remaining = $timeoutSeconds - $elapsed
+            $sleepSeconds = [Math]::Min($pollSeconds, [Math]::Max(1.0, $remaining))
+            Start-Sleep -Milliseconds ([int]($sleepSeconds * 1000))
+          }
   release:
+    needs: gate
+    # A v* tag push proceeds only when the gate job succeeded (green CI and Desktop
+    # CI for this exact commit). A manual workflow_dispatch is the dry run: the gate
+    # is skipped there, and no GitHub Release is created or modified.
+    if: ${{ !cancelled() && (needs.gate.result == 'success' || (github.event_name == 'workflow_dispatch' && needs.gate.result == 'skipped')) }}
     runs-on: windows-latest
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@v4
       - name: Require tag and package versions to match
@@ -49,6 +240,10 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal --component rustfmt
           rustup default stable
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: petdeck/src-tauri -> target
       - name: Install locked dependencies
         working-directory: petdeck
         run: npm ci
@@ -82,6 +277,17 @@ jobs:
           npm run check:contrast
           cargo fmt --check --manifest-path src-tauri/Cargo.toml
           cargo test --manifest-path src-tauri/Cargo.toml
+      - name: Cache Playwright Chromium
+        uses: actions/cache@v4
+        with:
+          path: ~/AppData/Local/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('petdeck/package-lock.json') }}
+      - name: Install Playwright Chromium
+        working-directory: petdeck
+        run: npx playwright install chromium
+      - name: UI smoke and axe accessibility gate (demo mode)
+        working-directory: petdeck
+        run: npm run test:e2e
       # The private key is exposed only to the lockfile-pinned local Tauri CLI.
       # Do not replace this with an unpinned third-party publishing action.
       - name: Build and sign NSIS artifacts
@@ -99,6 +305,9 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          # Prerelease versions publish rc.json, never the stable latest.json.
+          $isRc = $version -match '-'
+          $manifestName = if ($isRc) { 'rc.json' } else { 'latest.json' }
           $bundle = (Resolve-Path 'src-tauri/target/release/bundle/nsis').Path
           $installers = @(Get-ChildItem $bundle -Filter '*_x64-setup.exe' -File)
           if ($installers.Count -ne 1) { throw "expected one NSIS installer, found $($installers.Count)" }
@@ -144,11 +353,12 @@ jobs:
               'windows-x86_64-nsis' = $platform
             }
           }
-          $manifestFile = Join-Path $bundle 'latest.json'
+          $manifestFile = Join-Path $bundle $manifestName
           $manifest | ConvertTo-Json -Depth 6 | Set-Content $manifestFile -Encoding utf8NoBOM
           npm run release:check -- --file "$manifestFile" --expect "$version"
           if ($LASTEXITCODE -ne 0) { throw 'local updater manifest validation failed' }
           Write-Host ("verified installer: {0} ({1:N1} MB)" -f $installer.Name, ($installer.Length / 1MB))
+          Write-Host "updater manifest: $manifestName (prerelease=$isRc)"
       # Nothing is publicly released above this step. A failed rerun can resume
       # uploading to the same draft, but can never overwrite a public release.
       - name: Create or update draft GitHub Release
@@ -161,20 +371,45 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $false
+          $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          $tag = $env:RELEASE_TAG
+          if ($tag -ne "v$version") { throw "release tag $tag does not match package version $version" }
+          # Prerelease versions (e.g. 1.0.0-rc.2) upload a separate rc.json and are
+          # always marked prerelease. The stable updater only polls latest.json from
+          # the latest non-prerelease release, so an rc must never carry latest.json.
+          # Manual testers download the rc installer and rc.json from the release page.
+          $isRc = $version -match '-'
+          $manifestName = if ($isRc) { 'rc.json' } else { 'latest.json' }
+          $staleManifestName = if ($isRc) { 'latest.json' } else { 'rc.json' }
           $bundle = (Resolve-Path 'src-tauri/target/release/bundle/nsis').Path
           $installer = @(Get-ChildItem $bundle -Filter '*_x64-setup.exe' -File)
           if ($installer.Count -ne 1) { throw 'verified NSIS installer is missing before draft upload' }
-          $assets = @($installer[0].FullName, "$($installer[0].FullName).sig", (Join-Path $bundle 'latest.json'))
+          $assets = @($installer[0].FullName, "$($installer[0].FullName).sig", (Join-Path $bundle $manifestName))
           foreach ($asset in $assets) {
             if (-not (Test-Path $asset -PathType Leaf)) { throw "missing release asset: $asset" }
           }
-          $existingJson = gh release view $env:RELEASE_TAG --json isDraft 2>$null
+          $existingJson = gh release view $tag --json 'isDraft,isPrerelease,assets' 2>$null
           if ($LASTEXITCODE -eq 0) {
             $existing = $existingJson | ConvertFrom-Json
-            if (-not $existing.isDraft) { throw "release $env:RELEASE_TAG is already public; refusing to replace its assets" }
-            gh release upload $env:RELEASE_TAG @assets --clobber
+            if (-not $existing.isDraft) { throw "release $tag is already public; refusing to replace its assets" }
+            if ($isRc -and -not $existing.isPrerelease) {
+              gh release edit $tag --prerelease
+              if ($LASTEXITCODE -ne 0) { throw "failed to mark draft $tag as prerelease" }
+            }
+            if (-not $isRc -and $existing.isPrerelease) { throw "release $tag is marked prerelease; refusing to attach a stable $manifestName" }
+            # A draft created before this rule may still carry the wrong manifest.
+            $existingAssetNames = @($existing.assets | ForEach-Object { $_.name })
+            if ($existingAssetNames -contains $staleManifestName) {
+              gh release delete-asset $tag $staleManifestName --yes
+              if ($LASTEXITCODE -ne 0) { throw "failed to remove stale $staleManifestName from draft $tag" }
+            }
+            gh release upload $tag @assets --clobber
+            if ($LASTEXITCODE -ne 0) { throw 'draft release upload failed' }
           } else {
-            gh release create $env:RELEASE_TAG @assets --draft --title "PetDeck $env:RELEASE_TAG" --notes 'See the assets below to download and install PetDeck.'
+            $createArgs = @('release', 'create', $tag) + $assets + @('--draft', '--title', "PetDeck $tag", '--notes', 'See the assets below to download and install PetDeck.')
+            if ($isRc) { $createArgs += '--prerelease' }
+            gh @createArgs
+            if ($LASTEXITCODE -ne 0) { throw 'draft release creation failed' }
           }
-          if ($LASTEXITCODE -ne 0) { throw 'draft release upload failed' }
-          Write-Host "Draft $env:RELEASE_TAG is ready for manual review and publication."
+          $channel = if ($isRc) { 'prerelease' } else { 'stable' }
+          Write-Host "Draft $tag ($channel, manifest $manifestName) is ready for manual review and publication."
