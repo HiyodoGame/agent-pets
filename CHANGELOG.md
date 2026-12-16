@@ -1,8 +1,8 @@
 # Changelog
 
-本项目的全部重要变更记录于此。格式参考 Keep a Changelog；版本号遵循 SemVer。当前候选线为 `1.0.0-rc.2`（候选版，不是正式 v1.0），stable 通道仍是 v0.2.0。
+本项目的全部重要变更记录于此。格式参考 Keep a Changelog；版本号遵循 SemVer。当前最新候选发布为 `v1.0.0-rc.2`（2026-12-16 的 pre-release，不是正式 v1.0），stable 通道仍是 v0.2.0。
 
-> **版本状态（2026-12-16）**：`1.0.0-rc.2` 是包含 2026-12-15 P0 修复与 rc.1 后无障碍修复的候选版，按发布规则只作为 GitHub pre-release 和 `rc.json` 渠道发布，不进入 stable；不是正式 v1.0。rc.1（2026-12-10）于 12-10 至 12-15 曾以 `prerelease=false` 进入 stable，12-15 已改回 pre-release，`/releases/latest` 回到 v0.2.0；其历史 `latest.json` 资产仍在但不提供 stable 通道。客户端没有显式 rc 通道，rc.2 安装包仍需从发布页手动下载。正式 v1.0 还需候选 B 级验收与连续自用周，见 [ROADMAP](docs/ROADMAP.md)。
+> **版本状态（2026-12-16）**：`1.0.0-rc.2` 已以 GitHub pre-release 发布（`published_at=2026-12-16T08:18:06Z`），包含 2026-12-15 P0 修复与 rc.1 后无障碍修复；资产仅安装包、`.sig`、`rc.json`，不含 `latest.json`，不进入 stable；不是正式 v1.0。rc.1（2026-12-10）于 12-10 至 12-15 曾以 `prerelease=false` 进入 stable，12-15 已改回 pre-release；其历史 `latest.json` 资产仍在但不提供 stable 通道，`/releases/latest` 仍为 v0.2.0。客户端没有显式 rc 通道，rc.2 安装包需从发布页手动下载；B 级验收为 0、自用周未开始。正式 v1.0 的门槛见 [ROADMAP](docs/ROADMAP.md)。
 
 ## [未发布]
 
@@ -24,8 +24,8 @@
 
 ### 变更
 
-- **CI 与发布门禁**：`ci.yml` 加同 ref concurrency、30 分钟超时、npm/Playwright 缓存及 E2E/axe；`desktop.yml` 加 concurrency、45 分钟超时、Rust 缓存，PR 路径收窄到 15 个锚点；`release.yml` 的 tag 推送先由 gate 等**同一提交 SHA** 的 CI 与 Desktop CI 全绿（最长 45 分钟，缺跑宽限 3 分钟，已完成 run 有失败或超时则阻断），质量门新增 Playwright 安装与 `npm run test:e2e`（Chromium 演示模式 smoke + axe，不是真实 Tauri E2E），dispatch 干跑跳过 gate 且不写 Release。只有本地静态/PyYAML/mock 场景与 `release:check` 正反例验证，未提交、未推送、未在真实 GitHub runner 触发。
-- **候选发布制品拆分**：候选版只生成/上传 `rc.json` 并使用 `--prerelease`，稳定版只生成/上传 `latest.json` 且不得为 pre-release；只创建/更新 draft，由人工 publish；同 tag 已有公开 Release 时拒绝覆盖资产。客户端仍无显式 rc/staging 更新通道，`rc.json` 只是发布资产，当前测试者需手动下载 rc.1；现有 rc.1 的历史 `latest.json` 资产保留但不再由 latest 端点提供。
+- **CI 与发布门禁**：`ci.yml` 加同 ref concurrency、30 分钟超时、npm/Playwright 缓存及 E2E/axe；`desktop.yml` 加 concurrency、45 分钟超时、Rust 缓存，PR 路径收窄到 15 个锚点；`release.yml` 的 tag 推送先由 gate 等**同一提交 SHA** 的 CI 与 Desktop CI 全绿（最长 45 分钟，缺跑宽限 3 分钟，已完成 run 有失败或超时则阻断），质量门新增 Playwright 安装与 `npm run test:e2e`（Chromium 演示模式 smoke + axe，不是真实 Tauri E2E），dispatch 干跑跳过 gate 且不写 Release。实跑结果：PR #4/#5、合并后 master 与 `v1.0.0-rc.2` tag 的 CI/Desktop CI 均成功；dispatch 干跑 `49746327233` 无 Release 副作用；真实 tag Release `49750443471` 的 gate 核对同 SHA `876bfb9` 后构建签名并生成 draft，人工发布为 pre-release。run/资产回填见[P0 修复实施记录](docs/2026-12-15-P0修复实施记录.md)。
+- **候选发布制品拆分**：候选版只生成/上传 `rc.json` 并使用 `--prerelease`，稳定版只生成/上传 `latest.json` 且不得为 pre-release；只创建/更新 draft，由人工 publish；同 tag 已有公开 Release 时拒绝覆盖资产。`v1.0.0-rc.2` 已于 2026-12-16 发布为 pre-release，draft 与公开资产仅安装包、`.sig`、`rc.json`（无 `latest.json`），`/releases/latest` 仍为 `v0.2.0`。客户端仍无显式 rc/staging 更新通道，`rc.json` 只是发布资产，测试者需从 rc.2 发布页手动下载；rc.1 的历史 `latest.json` 资产保留但不再由 latest 端点提供。
 - **对比度门禁**：`npm run check:contrast` 的文本令牌检查面从 2 个（base / container）扩展到 5 个（增加 elevated / spotlight / fill-secondary），深浅两套主题下四个文本令牌全部 ≥ 4.5:1；边框仍只在 base / container 上校验。
 
 ## [1.0.0-rc.1] — 2026-12-10
