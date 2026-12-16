@@ -419,7 +419,7 @@ export function demoRequest<T>(path: string, init: RequestInit = {}): T {
   if (parts[2] === 'reports' && parts[3]) return { ok: true, report: reports[0] } as T
   if (url.pathname === '/api/runtime/status') {
     const status: RuntimeStatusSnapshot = {
-      ok: true, version: '1.0.0-rc.1-demo', node: 'v24.18.0', startedAt: new Date(now() - 3600_000).toISOString(), port: 5199, authRequired: true,
+      ok: true, version: '1.0.0-rc.2-demo', node: 'v24.18.0', startedAt: new Date(now() - 3600_000).toISOString(), port: 5199, authRequired: true,
       dataDir: storage.dataDir, logDir: storage.dataDir + '\\logs', dbVersion: 5,
       runtime: { startedAt: new Date(now() - 3600_000).toISOString(), uptimeSec: 3600, dataDir: storage.dataDir, dbVersion: 5, maxConcurrent: 2, active: 1,
         counts: { total: tasks.length, running: 1, queued: 1, review: 1, pending_merge: 1, needs_decision: 1 } },
