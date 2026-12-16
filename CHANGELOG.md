@@ -1,12 +1,16 @@
 # Changelog
 
-本项目的全部重要变更记录于此。格式参考 Keep a Changelog；版本号遵循 SemVer。当前最新 tag 是候选版 `1.0.0-rc.1`（不是正式 v1.0），stable 通道仍是 v0.2.0。
+本项目的全部重要变更记录于此。格式参考 Keep a Changelog；版本号遵循 SemVer。当前候选线为 `1.0.0-rc.2`（候选版，不是正式 v1.0），stable 通道仍是 v0.2.0。
 
-> **版本状态（2026-12-15）**：`1.0.0-rc.1` 是发布候选，不是正式版。它于 2026-12-10 发布时 `prerelease=false`，2026-12-10 至 12-15 曾被当作 GitHub stable latest；2026-12-15 已将该 Release 改回 pre-release，`/releases/latest` 回到 v0.2.0。rc.1 安装包仍可从发布页手动下载，但其 `latest.json` 不再由 latest 通道提供；客户端没有显式 rc 通道。正式 v1.0 还需自用周与 B 级证据，见 [ROADMAP](docs/ROADMAP.md)。
+> **版本状态（2026-12-16）**：`1.0.0-rc.2` 是包含 2026-12-15 P0 修复与 rc.1 后无障碍修复的候选版，按发布规则只作为 GitHub pre-release 和 `rc.json` 渠道发布，不进入 stable；不是正式 v1.0。rc.1（2026-12-10）于 12-10 至 12-15 曾以 `prerelease=false` 进入 stable，12-15 已改回 pre-release，`/releases/latest` 回到 v0.2.0；其历史 `latest.json` 资产仍在但不提供 stable 通道。客户端没有显式 rc 通道，rc.2 安装包仍需从发布页手动下载。正式 v1.0 还需候选 B 级验收与连续自用周，见 [ROADMAP](docs/ROADMAP.md)。
 
 ## [未发布]
 
-以下为本轮尚未发布的工作区变更（**未提交、未推送、未发布**），**不在 rc.1 安装包内**；不 bump 版本，随下一版发布。其中新的 CI/发布规则只是本地文件，未触发 GitHub Actions。
+暂无未发布的变更。
+
+## [1.0.0-rc.2] — 2026-12-16
+
+本候选包含 2026-12-15 P0 修复、PR #4 的真实 CI/发布门禁，以及 rc.1 tag 后补入而旧包未包含的无障碍修复。**不在 rc.1 安装包内**；下列 A 级自动化不代表 B 级真机验收。
 
 ### 新增
 
@@ -20,8 +24,8 @@
 
 ### 变更
 
-- **CI 与发布门禁（仅本地，未生效）**：`ci.yml` 加同 ref concurrency、30 分钟超时、npm/Playwright 缓存及 E2E/axe；`desktop.yml` 加 concurrency、45 分钟超时、Rust 缓存，PR 路径收窄到 15 个锚点；`release.yml` 的 tag 推送先由 gate 等**同一提交 SHA** 的 CI 与 Desktop CI 全绿（最长 45 分钟，缺跑宽限 3 分钟，已完成 run 有失败或超时则阻断），质量门新增 Playwright 安装与 `npm run test:e2e`（Chromium 演示模式 smoke + axe，不是真实 Tauri E2E），dispatch 干跑跳过 gate 且不写 Release。只有本地静态/PyYAML/mock 场景与 `release:check` 正反例验证，未提交、未推送、未在真实 GitHub runner 触发。
-- **候选发布制品拆分（仅本地，未生效）**：候选版只生成/上传 `rc.json` 并使用 `--prerelease`，稳定版只生成/上传 `latest.json` 且不得为 pre-release；只创建/更新 draft，由人工 publish；同 tag 已有公开 Release 时拒绝覆盖资产。客户端仍无显式 rc/staging 更新通道，`rc.json` 只是发布资产，当前测试者需手动下载 rc.1；现有 rc.1 的历史 `latest.json` 资产保留但不再由 latest 端点提供。
+- **CI 与发布门禁**：`ci.yml` 加同 ref concurrency、30 分钟超时、npm/Playwright 缓存及 E2E/axe；`desktop.yml` 加 concurrency、45 分钟超时、Rust 缓存，PR 路径收窄到 15 个锚点；`release.yml` 的 tag 推送先由 gate 等**同一提交 SHA** 的 CI 与 Desktop CI 全绿（最长 45 分钟，缺跑宽限 3 分钟，已完成 run 有失败或超时则阻断），质量门新增 Playwright 安装与 `npm run test:e2e`（Chromium 演示模式 smoke + axe，不是真实 Tauri E2E），dispatch 干跑跳过 gate 且不写 Release。只有本地静态/PyYAML/mock 场景与 `release:check` 正反例验证，未提交、未推送、未在真实 GitHub runner 触发。
+- **候选发布制品拆分**：候选版只生成/上传 `rc.json` 并使用 `--prerelease`，稳定版只生成/上传 `latest.json` 且不得为 pre-release；只创建/更新 draft，由人工 publish；同 tag 已有公开 Release 时拒绝覆盖资产。客户端仍无显式 rc/staging 更新通道，`rc.json` 只是发布资产，当前测试者需手动下载 rc.1；现有 rc.1 的历史 `latest.json` 资产保留但不再由 latest 端点提供。
 - **对比度门禁**：`npm run check:contrast` 的文本令牌检查面从 2 个（base / container）扩展到 5 个（增加 elevated / spotlight / fill-secondary），深浅两套主题下四个文本令牌全部 ≥ 4.5:1；边框仍只在 base / container 上校验。
 
 ## [1.0.0-rc.1] — 2026-12-10
@@ -215,7 +219,8 @@
 - Tauri 2 桌面壳：bridge 子进程托管（崩溃重启）、Node ≥24 检测、随机 token + 动态端口、NSIS 打包（含 WebView2 bootstrapper）。
 - 质量：约 290 单测、oxlint 0 告警、tsc --noEmit、GitHub Actions CI。
 
-[未发布]: https://github.com/HiyodoGame/agent-pets/compare/v1.0.0-rc.1...HEAD
+[未发布]: https://github.com/HiyodoGame/agent-pets/compare/v1.0.0-rc.2...HEAD
+[1.0.0-rc.2]: https://github.com/HiyodoGame/agent-pets/releases/tag/v1.0.0-rc.2
 [1.0.0-rc.1]: https://github.com/HiyodoGame/agent-pets/releases/tag/v1.0.0-rc.1
 [0.2.0]: https://github.com/HiyodoGame/agent-pets/releases/tag/v0.2.0
 [0.1.3]: https://github.com/HiyodoGame/agent-pets/releases/tag/v0.1.3
