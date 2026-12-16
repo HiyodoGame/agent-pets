@@ -3,13 +3,46 @@ name: Desktop CI
 on:
   push:
     branches: [master]
-    paths: ['petdeck/**', '.github/workflows/desktop.yml']
+    # release.yml gates every v* tag on a green Desktop CI run for the tagged
+    # commit, so the Windows build must also start for v* tag pushes (GitHub
+    # does not evaluate path filters for tag pushes).
+    tags: ['v*']
+    # Only files that can change the desktop bundle, its bundled server/Node
+    # runtime, or the checks this workflow runs trigger the Windows build.
+    # Docs, screenshots, e2e specs and other web-only files stay on fast CI.
+    paths: &desktop-paths
+      - '.github/workflows/desktop.yml'
+      - 'petdeck/src-tauri/**'
+      - 'petdeck/server/**'
+      - 'petdeck/src/**'
+      - 'petdeck/public/**'
+      - 'petdeck/index.html'
+      - 'petdeck/pet.html'
+      - 'petdeck/vite.config.js'
+      - 'petdeck/tsconfig.json'
+      - 'petdeck/.oxlintrc.json'
+      - 'petdeck/package.json'
+      - 'petdeck/package-lock.json'
+      - 'petdeck/node-runtime.json'
+      - 'petdeck/scripts/fetch-node.mjs'
+      - 'petdeck/scripts/check-contrast.mjs'
   pull_request:
-    paths: ['petdeck/**', '.github/workflows/desktop.yml']
+    paths: *desktop-paths
+  # Lets a release gate ask for a fresh Desktop CI run on the pushed tag when
+  # the automatic run was missed; the manual run still targets the same commit.
+  workflow_dispatch:
+
+# A newer push/PR update to the same ref supersedes older runs for that ref.
+# Each tag is its own ref, so a tag's release-gating run is never cancelled by
+# another branch; re-pushing the same tag supersedes its old run.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   desktop:
     runs-on: windows-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -17,6 +50,10 @@ jobs:
           node-version: 24
           cache: npm
           cache-dependency-path: petdeck/package-lock.json
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: petdeck/src-tauri -> target
       - name: Install
         working-directory: petdeck
         run: npm ci

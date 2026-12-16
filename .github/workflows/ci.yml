@@ -3,11 +3,25 @@ name: CI
 on:
   push:
     branches: [master]
+    # release.yml gates every v* tag on a green CI run for the tagged commit, so
+    # CI must also run on tag pushes. Path filters are not evaluated for tags.
+    tags: ['v*']
   pull_request:
+  # Lets a release gate ask for a fresh CI run on the pushed tag when the
+  # automatic run was missed; the manual run still targets the same commit.
+  workflow_dispatch:
+
+# A newer push/PR update to the same ref supersedes older runs for that ref.
+# Each tag is its own ref, so a tag's release-gating run is never cancelled by
+# another branch; re-pushing the same tag supersedes its old run.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   ci:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -33,6 +47,11 @@ jobs:
       - name: Contrast gate (WCAG AA)
         working-directory: petdeck
         run: npm run check:contrast
+      - name: Cache Playwright Chromium
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('petdeck/package-lock.json') }}
       - name: Install Playwright Chromium
         working-directory: petdeck
         run: npx playwright install --with-deps chromium
