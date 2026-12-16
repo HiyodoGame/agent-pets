@@ -15,6 +15,15 @@ function fakeChild(pid) {
   return child;
 }
 
+// Fails fast when a stop() waiter is orphaned instead of hanging until the test timeout.
+function withDeadline(promise, ms, label) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`${label} did not settle within ${ms}ms`)), ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
 test('supervisor: POSIX stop signals the process group, not only the direct CLI', async () => {
   const child = fakeChild(4242);
   const groupSignals = [];
@@ -127,4 +136,70 @@ test('supervisor: Windows stop kills the whole tree with taskkill /T', async () 
   child.emit('close', 0, null);
   await stopped;
   assert.equal(handle.stopped, true);
+});
+
+test('supervisor: concurrent stop callers all resolve when the process closes', async () => {
+  const child = fakeChild(4747);
+  const groupSignals = [];
+  const supervisor = createSupervisor({
+    platform: 'linux',
+    spawnImpl: () => child,
+    killGroupImpl: (pid, signal) => groupSignals.push({ pid, signal }),
+    // Long enough that only a broken waiter would still be pending after close.
+    killTimeoutMs: 60_000,
+    logger: quiet,
+  });
+  const handle = supervisor.start({ runId: 'run', taskId: 'task', command: process.execPath, args: [], cwd: process.cwd(), parseLine: () => ({ events: [] }) });
+  const first = handle.stop();
+  const second = handle.stop();
+  child.emit('close', null, 'SIGTERM');
+  await Promise.all([
+    withDeadline(first, 1000, 'first stop()'),
+    withDeadline(second, 1000, 'second stop()'),
+  ]);
+  assert.deepEqual(groupSignals, [{ pid: 4747, signal: 'SIGTERM' }], 'a concurrent stop must not signal the group twice');
+});
+
+test('supervisor: concurrent stop callers all resolve when escalation times out', async () => {
+  const child = fakeChild(4848);
+  const groupSignals = [];
+  const supervisor = createSupervisor({
+    platform: 'linux',
+    spawnImpl: () => child,
+    killGroupImpl: (pid, signal) => groupSignals.push({ pid, signal }),
+    killTimeoutMs: 20,
+    logger: quiet,
+  });
+  const handle = supervisor.start({ runId: 'run', taskId: 'task', command: process.execPath, args: [], cwd: process.cwd(), parseLine: () => ({ events: [] }) });
+  const first = handle.stop();
+  const second = handle.stop();
+  await Promise.all([
+    withDeadline(first, 2000, 'first stop()'),
+    withDeadline(second, 2000, 'second stop()'),
+  ]);
+  assert.deepEqual(groupSignals, [
+    { pid: 4848, signal: 'SIGTERM' },
+    { pid: 4848, signal: 'SIGKILL' },
+  ]);
+  assert.ok(child.signals.includes('SIGKILL'));
+  // After the timeout has settled the waiters, another stop() must not hang.
+  await withDeadline(handle.stop(), 1000, 'stop() after timeout');
+});
+
+test('supervisor: a process that closes during the grace period is not escalated afterwards', async () => {
+  const child = fakeChild(4949);
+  const groupSignals = [];
+  const supervisor = createSupervisor({
+    platform: 'linux',
+    spawnImpl: () => child,
+    killGroupImpl: (pid, signal) => groupSignals.push({ pid, signal }),
+    killTimeoutMs: 20,
+    logger: quiet,
+  });
+  const handle = supervisor.start({ runId: 'run', taskId: 'task', command: process.execPath, args: [], cwd: process.cwd(), parseLine: () => ({ events: [] }) });
+  const stopped = handle.stop();
+  child.emit('close', 0, null);
+  await withDeadline(stopped, 1000, 'stop()');
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  assert.deepEqual(groupSignals, [{ pid: 4949, signal: 'SIGTERM' }], 'the escalation timer must be cleared once the process is gone');
 });

@@ -74,3 +74,16 @@ test('observe: missing Gemini root => []', async () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'petdeck-gemini-empty-'));
   assert.deepEqual(await observe({ home }), []);
 });
+
+test('observe: a quiet running turn expires instead of staying active forever', async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'petdeck-gemini-stale-'));
+  const dir = path.join(home, '.gemini', 'tmp', 'p1', 'chats');
+  fs.mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, 'session-old.jsonl');
+  fs.writeFileSync(file, [meta(), user('working')].join('\n'));
+  const now = Date.now();
+  fs.utimesSync(file, new Date(now - 61 * 60_000), new Date(now - 61 * 60_000));
+  const rows = await observe({ home, now });
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].status, 'unknown');
+});

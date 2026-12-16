@@ -90,25 +90,33 @@ function openVerifiedDatabase(file) {
   }
 }
 
-/** Open (and migrate) the runtime database. Returns an object with narrow methods. */
-export function openRuntimeDb({ dataDir = resolveDataDir(), filename = 'petdeck.sqlite' } = {}) {
+/**
+ * Open (and migrate) the runtime database. Returns an object with narrow methods.
+ * `migrationHooks.afterStep(step)` is an optional observer for diagnostics/tests; a
+ * throw from it aborts and rolls back the whole migration (fault-injection seam).
+ */
+export function openRuntimeDb({ dataDir = resolveDataDir(), filename = 'petdeck.sqlite', migrationHooks = null } = {}) {
   fs.mkdirSync(dataDir, { recursive: true });
   const { db, integrity } = openVerifiedDatabase(path.join(dataDir, filename));
-  db.exec('PRAGMA journal_mode = WAL');
-  db.exec('PRAGMA foreign_keys = ON');
-  migrate(db);
+  try {
+    db.exec('PRAGMA journal_mode = WAL');
+    db.exec('PRAGMA foreign_keys = ON');
+    migrate(db, migrationHooks);
+  } catch (error) {
+    // Release the file handle so a failed start never leaves the database locked.
+    try { db.close(); } catch { /* already closed */ }
+    throw error;
+  }
   const store = createStore(db);
   // Not part of the store API surface used by callers; read-only recovery metadata.
   store.integrity = integrity;
   return store;
 }
 
-function migrate(db) {
-  const row = db.prepare('PRAGMA user_version').get();
-  const current = Number(row?.user_version ?? 0);
-  if (current > SCHEMA_VERSION) throw new Error('database schema is newer than this build');
-  if (current >= SCHEMA_VERSION) return;
-  db.exec(`
+// Full current definitions: a fresh database gets every column from CREATE TABLE,
+// while tables that already exist are left untouched (IF NOT EXISTS) and receive any
+// missing columns through the ADDED_COLUMNS migration list below.
+const BASE_SCHEMA_SQL = `
     CREATE TABLE IF NOT EXISTS projects (
       id TEXT PRIMARY KEY,
       name TEXT NOT NULL,
@@ -172,28 +180,9 @@ function migrate(db) {
     );
     CREATE INDEX IF NOT EXISTS idx_events_task ON events(task_id, id);
     CREATE INDEX IF NOT EXISTS idx_runs_task ON runs(task_id, started_at);
-  `);
-  // v1 -> v2: dependency/priority columns, decision cards and durable settings.
-  const taskColumns = new Set(db.prepare('PRAGMA table_info(tasks)').all().map((c) => c.name));
-  if (!taskColumns.has('depends_on')) db.exec("ALTER TABLE tasks ADD COLUMN depends_on TEXT NOT NULL DEFAULT '[]'");
-  if (!taskColumns.has('priority')) db.exec('ALTER TABLE tasks ADD COLUMN priority INTEGER NOT NULL DEFAULT 0');
-  if (!taskColumns.has('queued_prompt')) db.exec('ALTER TABLE tasks ADD COLUMN queued_prompt TEXT');
-  if (!taskColumns.has('queued_resume')) db.exec('ALTER TABLE tasks ADD COLUMN queued_resume INTEGER NOT NULL DEFAULT 0');
-  // v2 -> v3: acceptance/merge lifecycle, acceptance summary and durable artifacts.
-  const projectColumns = new Set(db.prepare('PRAGMA table_info(projects)').all().map((c) => c.name));
-  if (!projectColumns.has('base_branch')) db.exec('ALTER TABLE projects ADD COLUMN base_branch TEXT');
-  if (!taskColumns.has('summary')) db.exec('ALTER TABLE tasks ADD COLUMN summary TEXT');
-  if (!taskColumns.has('last_feedback')) db.exec('ALTER TABLE tasks ADD COLUMN last_feedback TEXT');
-  if (!taskColumns.has('reviewed_at')) db.exec('ALTER TABLE tasks ADD COLUMN reviewed_at INTEGER');
-  if (!taskColumns.has('merged_at')) db.exec('ALTER TABLE tasks ADD COLUMN merged_at INTEGER');
-  if (!taskColumns.has('merge_token')) db.exec('ALTER TABLE tasks ADD COLUMN merge_token TEXT');
-  if (!taskColumns.has('merge_token_expires')) db.exec('ALTER TABLE tasks ADD COLUMN merge_token_expires INTEGER');
-  if (!taskColumns.has('reject_count')) db.exec('ALTER TABLE tasks ADD COLUMN reject_count INTEGER NOT NULL DEFAULT 0');
-  // v4 -> v5: acceptance criteria are first-class, and unisolated auto-runs need an
-  // explicit per-task consent flag (non-git projects have no worktree isolation).
-  if (!taskColumns.has('acceptance')) db.exec('ALTER TABLE tasks ADD COLUMN acceptance TEXT');
-  if (!taskColumns.has('allow_unisolated')) db.exec('ALTER TABLE tasks ADD COLUMN allow_unisolated INTEGER NOT NULL DEFAULT 0');
-  db.exec(`
+`;
+
+const EXTENDED_SCHEMA_SQL = `
     CREATE TABLE IF NOT EXISTS decisions (
       id TEXT PRIMARY KEY,
       task_id TEXT NOT NULL REFERENCES tasks(id),
@@ -261,21 +250,109 @@ function migrate(db) {
       UNIQUE(report_date, project_id)
     );
     CREATE INDEX IF NOT EXISTS idx_reports_date ON reports(report_date DESC, updated_at DESC);
-    PRAGMA user_version = ${SCHEMA_VERSION};
-  `);
+`;
+
+// Columns added after v1, in historical order. Every entry must match the column
+// declared in CREATE TABLE above (db-migration.test.mjs compares a freshly created
+// schema against migrated v1/v5 schemas). Only missing columns are ALTERed in.
+const ADDED_COLUMNS = [
+  // v1 -> v2: dependency/priority columns and queued prompts.
+  ['tasks', 'depends_on', "TEXT NOT NULL DEFAULT '[]'"],
+  ['tasks', 'priority', 'INTEGER NOT NULL DEFAULT 0'],
+  ['tasks', 'queued_prompt', 'TEXT'],
+  ['tasks', 'queued_resume', 'INTEGER NOT NULL DEFAULT 0'],
+  // v2 -> v3: acceptance/merge lifecycle, acceptance summary and durable artifacts.
+  ['projects', 'base_branch', 'TEXT'],
+  ['tasks', 'summary', 'TEXT'],
+  ['tasks', 'last_feedback', 'TEXT'],
+  ['tasks', 'reviewed_at', 'INTEGER'],
+  ['tasks', 'merged_at', 'INTEGER'],
+  ['tasks', 'merge_token', 'TEXT'],
+  ['tasks', 'merge_token_expires', 'INTEGER'],
+  ['tasks', 'reject_count', 'INTEGER NOT NULL DEFAULT 0'],
+  // v4 -> v5: acceptance criteria are first-class, and unisolated auto-runs need an
+  // explicit per-task consent flag (non-git projects have no worktree isolation).
+  ['tasks', 'acceptance', 'TEXT'],
+  ['tasks', 'allow_unisolated', 'INTEGER NOT NULL DEFAULT 0'],
   // v5 -> v6: manager conversations are scoped by project.
-  const managerColumns = new Set(db.prepare('PRAGMA table_info(manager_messages)').all().map((c) => c.name));
-  if (!managerColumns.has('project_id')) db.exec('ALTER TABLE manager_messages ADD COLUMN project_id TEXT');
+  ['manager_messages', 'project_id', 'TEXT'],
   // v6 -> v7: persist agent-reported usage/cost per run for the usage view.
-  const runColumns = new Set(db.prepare('PRAGMA table_info(runs)').all().map((c) => c.name));
-  if (!runColumns.has('cost_usd')) db.exec('ALTER TABLE runs ADD COLUMN cost_usd REAL');
-  if (!runColumns.has('tokens_in')) db.exec('ALTER TABLE runs ADD COLUMN tokens_in INTEGER');
-  if (!runColumns.has('tokens_out')) db.exec('ALTER TABLE runs ADD COLUMN tokens_out INTEGER');
-  if (!runColumns.has('tokens_cache')) db.exec('ALTER TABLE runs ADD COLUMN tokens_cache INTEGER');
+  ['runs', 'cost_usd', 'REAL'],
+  ['runs', 'tokens_in', 'INTEGER'],
+  ['runs', 'tokens_out', 'INTEGER'],
+  ['runs', 'tokens_cache', 'INTEGER'],
   // v7 -> v8: task-bound GitHub pull requests and their last known state.
-  if (!taskColumns.has('pr_url')) db.exec('ALTER TABLE tasks ADD COLUMN pr_url TEXT');
-  if (!taskColumns.has('pr_number')) db.exec('ALTER TABLE tasks ADD COLUMN pr_number INTEGER');
-  if (!taskColumns.has('pr_state')) db.exec('ALTER TABLE tasks ADD COLUMN pr_state TEXT');
+  ['tasks', 'pr_url', 'TEXT'],
+  ['tasks', 'pr_number', 'INTEGER'],
+  ['tasks', 'pr_state', 'TEXT'],
+];
+
+const REQUIRED_TABLES = ['projects', 'tasks', 'runs', 'events', 'decisions', 'settings', 'artifacts', 'manager_messages', 'proposals', 'reports'];
+
+function readTableColumns(db, table) {
+  return new Set(db.prepare(`PRAGMA table_info(${table})`).all().map((c) => c.name));
+}
+
+/**
+ * Read-only startup self-check. It exists because databases written by the old
+ * non-atomic migration may be stamped SCHEMA_VERSION while missing a table or any
+ * migrated column (the version bump used to run before some ALTERs). Any missing
+ * table or migrated column marks the schema as needing repair, even when
+ * user_version already equals SCHEMA_VERSION.
+ */
+function schemaNeedsMigration(db) {
+  const tables = new Set(db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all().map((row) => row.name));
+  if (REQUIRED_TABLES.some((table) => !tables.has(table))) return true;
+  const known = new Map();
+  for (const [table, column] of ADDED_COLUMNS) {
+    let columns = known.get(table);
+    if (!columns) { columns = readTableColumns(db, table); known.set(table, columns); }
+    if (!columns.has(column)) return true;
+  }
+  return false;
+}
+
+/**
+ * Bring the schema up to SCHEMA_VERSION inside ONE transaction. SQLite makes DDL and
+ * the database-header field written by PRAGMA user_version transactional, so either
+ * every table/column and the new version stamp commit together or the whole
+ * migration rolls back and the next start retries from the untouched old schema.
+ * The version is stamped LAST on purpose; the old code stamped it before the last
+ * ALTERs and could leave a v8 database missing columns after a crash/failed ALTER.
+ */
+function migrate(db, hooks = null) {
+  const row = db.prepare('PRAGMA user_version').get();
+  const current = Number(row?.user_version ?? 0);
+  if (current > SCHEMA_VERSION) throw new Error('database schema is newer than this build');
+  // Healthy current databases take the read-only fast path; older or damaged ones
+  // run the idempotent ensure below.
+  if (current === SCHEMA_VERSION && !schemaNeedsMigration(db)) return;
+
+  const afterStep = (step) => { hooks?.afterStep?.(step); };
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    db.exec(BASE_SCHEMA_SQL);
+    afterStep({ kind: 'create-tables', group: 'base' });
+    db.exec(EXTENDED_SCHEMA_SQL);
+    afterStep({ kind: 'create-tables', group: 'extended' });
+
+    const known = new Map();
+    for (const [table, column, definition] of ADDED_COLUMNS) {
+      let columns = known.get(table);
+      if (!columns) { columns = readTableColumns(db, table); known.set(table, columns); }
+      if (columns.has(column)) continue;
+      db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+      columns.add(column);
+      afterStep({ kind: 'add-column', table, column });
+    }
+
+    db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+    afterStep({ kind: 'set-version', version: SCHEMA_VERSION });
+    db.exec('COMMIT');
+  } catch (error) {
+    try { db.exec('ROLLBACK'); } catch { /* SQLite may already have rolled back */ }
+    throw error;
+  }
 }
 
 function createStore(db) {
@@ -345,6 +422,48 @@ function createStore(db) {
   function getRow(stmt, ...args) { return stmt.get(...args); }
   function allRows(stmt, ...args) { return stmt.all(...args); }
 
+  // Synchronous transaction scope. The callback must not return a Promise: node:sqlite
+  // is synchronous, and committing before an async callback settles would silently
+  // break atomicity. Nested calls use savepoints so an inner rollback stays local.
+  let transactionDepth = 0;
+  function transaction(fn) {
+    if (typeof fn !== 'function') throw new TypeError('transaction requires a callback');
+    if (transactionDepth > 0) {
+      const savepoint = 'petdeck_sp_' + transactionDepth;
+      db.exec('SAVEPOINT ' + savepoint);
+      transactionDepth += 1;
+      try {
+        const result = fn();
+        if (result && typeof result.then === 'function') throw new TypeError('transaction callback must be synchronous');
+        db.exec('RELEASE ' + savepoint);
+        return result;
+      } catch (error) {
+        try { db.exec('ROLLBACK TO ' + savepoint); db.exec('RELEASE ' + savepoint); }
+        catch { /* SQLite may already have rolled back the savepoint */ }
+        throw error;
+      } finally {
+        transactionDepth -= 1;
+      }
+    }
+    db.exec('BEGIN IMMEDIATE');
+    transactionDepth = 1;
+    try {
+      const result = fn();
+      if (result && typeof result.then === 'function') throw new TypeError('transaction callback must be synchronous');
+      db.exec('COMMIT');
+      return result;
+    } catch (error) {
+      try { db.exec('ROLLBACK'); } catch { /* SQLite may already have rolled back */ }
+      throw error;
+    } finally {
+      transactionDepth = 0;
+    }
+  }
+  function normalizeStatuses(value) {
+    const list = Array.isArray(value) ? value : [value];
+    return [...new Set(list.filter((s) => typeof s === 'string' && s.length > 0))];
+  }
+
   return {
     path: location,
     close() { try { db.close(); } catch { /* already closed */ } },
@@ -353,6 +472,8 @@ function createStore(db) {
       const row = db.prepare('PRAGMA user_version').get();
       return Number(row?.user_version ?? 0);
     },
+    /** Run a synchronous callback as one atomic database unit (nested calls use savepoints). */
+    transaction,
 
     addProject({ name, projectPath, kind = 'git', baseBranch = null }) {
       const id = makeId();
@@ -421,15 +542,10 @@ function createStore(db) {
      *  WAL sync per event (~25 ms locally). */
     appendEvents(rows) {
       const written = [];
-      db.exec('BEGIN');
-      try {
+      transaction(() => {
         for (const row of rows) written.push(this.appendEvent(row));
-        db.exec('COMMIT');
-        return written;
-      } catch (error) {
-        db.exec('ROLLBACK');
-        throw error;
-      }
+      });
+      return written;
     },
     listEvents(taskId, { after = 0, before = 0, limit = 500 } = {}) {
       const capped = Math.max(1, Math.min(5000, limit));
@@ -465,6 +581,18 @@ function createStore(db) {
       const values = keys.map((k) => patch[k]);
       db.prepare('UPDATE decisions SET ' + sets.join(', ') + ' WHERE id = ?').run(...values, id);
       return this.getDecision(id);
+    },
+    /** Compare-and-set decision transition: true only when this call changed the row. */
+    updateDecisionIfStatus(id, expectedStatuses, patch) {
+      const statuses = normalizeStatuses(expectedStatuses);
+      const keys = Object.keys(patch ?? {}).filter((k) => DECISION_FIELDS.has(k));
+      if (!statuses.length || !keys.length) return false;
+      const sets = keys.map((k) => k + ' = ?');
+      const placeholders = statuses.map(() => '?').join(', ');
+      const result = db.prepare(
+        'UPDATE decisions SET ' + sets.join(', ') + ' WHERE id = ? AND status IN (' + placeholders + ')',
+      ).run(...keys.map((k) => patch[k]), id, ...statuses);
+      return Number(result.changes) > 0;
     },
 
     getSetting(key, fallback = null) {
@@ -531,6 +659,18 @@ function createStore(db) {
         .run(...keys.map((k) => patch[k]), nowMs(), id);
       return this.getProposal(id);
     },
+    /** Compare-and-set proposal transition: true only when this call changed the row. */
+    updateProposalIfStatus(id, expectedStatuses, patch) {
+      const statuses = normalizeStatuses(expectedStatuses);
+      const keys = Object.keys(patch ?? {}).filter((k) => PROPOSAL_FIELDS.has(k) && k !== 'updated_at');
+      if (!statuses.length || !keys.length) return false;
+      const sets = keys.map((k) => k + ' = ?');
+      const placeholders = statuses.map(() => '?').join(', ');
+      const result = db.prepare(
+        'UPDATE proposals SET ' + sets.join(', ') + ', updated_at = ? WHERE id = ? AND status IN (' + placeholders + ')',
+      ).run(...keys.map((k) => patch[k]), nowMs(), id, ...statuses);
+      return Number(result.changes) > 0;
+    },
 
     upsertReport({ date, projectId = '', title, body, stats = {}, source = 'local' }) {
       const existing = getRow(q.reportByDate, date, projectId);
@@ -547,18 +687,13 @@ function createStore(db) {
     /** Remove a task and every row that points at it. Artifact files are deleted by
      *  the runtime before this runs; this is the database half of the cascade. */
     deleteTaskCascade(taskId) {
-      db.exec('BEGIN');
-      try {
+      transaction(() => {
         q.deleteEventsByTask.run(taskId);
         q.deleteRunsByTask.run(taskId);
         q.deleteDecisionsByTask.run(taskId);
         q.deleteArtifactsByTask.run(taskId);
         q.deleteTaskRow.run(taskId);
-        db.exec('COMMIT');
-      } catch (error) {
-        db.exec('ROLLBACK');
-        throw error;
-      }
+      });
       return this.getTask(taskId) === null;
     },
 

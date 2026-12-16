@@ -46,7 +46,7 @@ test('parseKimi: empty/system-only => unknown and empty (no fabrication)', () =>
   assert.equal(sysOnly.lastMessage, '');
 });
 
-test('observe: walks session dirs newest-first cap 5, skips system-only files', async () => {
+test('observe: walks session dirs newest-first, skips system-only files', async () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'petdeck-kimi-'));
   const mk = (hash, uuid, lines) => {
     const d = path.join(home, '.kimi', 'sessions', hash, uuid);

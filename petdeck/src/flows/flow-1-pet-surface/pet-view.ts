@@ -1,6 +1,6 @@
 import type { ConnState } from '../../adapters/connection'
 import type { PetWindowMode } from '../../desktop/pet-layout.ts'
-import type { AgentStatus, PetEvent, SessionStatus } from '../shared/types'
+import type { AgentStatus, EventType, PetEvent, SessionStatus } from '../shared/types'
 import { t } from '../../i18n/index.ts'
 
 export interface PetSummary {
@@ -76,6 +76,28 @@ export function sanitizePetEventText(text: string, max = 160): string {
 
 export function notificationDecision(event: Pick<PetEvent, 'type'>, dnd: boolean): 'tap' | 'inbox' {
   return dnd && event.type !== 'decision' ? 'inbox' : 'tap'
+}
+
+const NOTIFICATION_RANK: Record<EventType, number> = {
+  decision: 4, stuck: 3, done: 2, 'relay-ready': 2, started: 1,
+}
+
+/**
+ * Collapse newly-arrived events from the same session into at most one system
+ * notification per batch, keeping the most actionable event (decision > stuck >
+ * done > started) at the position of that session's first arrival. The full
+ * `added` list still drives cards, growth and the DND queue. Re-observing the
+ * same ask/notify evidence is already filtered at the bridge, so repeated
+ * polls for one waiting turn cannot toast again.
+ */
+export function coalescePetNotifications(events: PetEvent[]): PetEvent[] {
+  const picked = new Map<string, PetEvent>()
+  for (const event of events) {
+    const key = event.sessionId || event.id
+    const previous = picked.get(key)
+    if (!previous || NOTIFICATION_RANK[event.type] > NOTIFICATION_RANK[previous.type]) picked.set(key, event)
+  }
+  return [...picked.values()]
 }
 
 export function petOverlayMode(input: { settingsOpen: boolean; menuOpen: boolean; activeEvent: boolean; expanded: boolean; hasError: boolean }): PetWindowMode {

@@ -3,7 +3,7 @@
 // Throws when unreachable (freshness contract).
 // inject: opencode run --format json (validated in spike; stable).
 import { runCli } from './exec.mjs';
-import { safeJson, settleRunningStatus } from './shared.mjs';
+import { safeJson, settleStaleStatus, OBSERVE_ROW_LIMIT } from './shared.mjs';
 import { handoffPackage } from '../tiers.mjs';
 
 export const id = 'opencode';
@@ -75,11 +75,12 @@ export function mapServeStatus(s = {}, now = Date.now()) {
   // v2 只在 turn 开始时写 busy、turn 结束时写 idle：busy 比 idle 新即「执行中」。
   const executing = busy != null && (idle == null || busy > idle);
   if (executing || (s.id && runningSessions.has(s.id))) {
-    return settleRunningStatus('running', activityAt, now);
+    return settleStaleStatus('running', activityAt, now);
   }
-  if (typeof s.status === 'string' && SERVE_STATUS[s.status]) return SERVE_STATUS[s.status];
+  // waiting/stuck 也是未结算状态：同样的 60 分钟静默期后不再当活动状态展示。
+  if (typeof s.status === 'string' && SERVE_STATUS[s.status]) return settleStaleStatus(SERVE_STATUS[s.status], activityAt, now);
   const outcome = s.outcome ?? s.idle_outcome;
-  if (typeof outcome === 'string' && SERVE_STATUS[outcome]) return SERVE_STATUS[outcome];
+  if (typeof outcome === 'string' && SERVE_STATUS[outcome]) return settleStaleStatus(SERVE_STATUS[outcome], activityAt, now);
   if (s.time?.completed || s.completed) return 'done';
   // Fallback only when the SSE watcher is unavailable: a null-outcome row updated
   // recently is *probably* running. With a live watcher, absence from the execution
@@ -196,12 +197,21 @@ export async function observe({ run = runCli, now = Date.now() } = {}) {
   if (r.status === 0) {
     let payload;
     try { payload = JSON.parse(r.stdout); } catch { throw new Error('opencode api: invalid JSON'); }
-    return parseServePayload(payload).slice(0, 5).map(toRow('serve-api', now));
+    return newestRows('serve-api', payload);
   }
   // v1 fallback: explicit serve on the historical default port, no auth.
   const res = await fetch('http://127.0.0.1:4096/session', { signal: AbortSignal.timeout(1500) });
   if (!res.ok) throw new Error(`opencode serve responded ${res.status}`);
-  return parseServePayload(await res.json()).slice(0, 5).map(toRow('serve-http', now));
+  return newestRows('serve-http', await res.json());
+
+  // 先完整映射再按 updatedAt 降序截断：接口给的行并不保证按更新时间排序，旧实现
+  // 先 slice(0,5) 会漏掉更新的会话。同一时间戳以 session id 升序作稳定 tiebreak。
+  function newestRows(source, payload) {
+    return parseServePayload(payload)
+      .map(toRow(source, now))
+      .sort((a, b) => (Number(b.updatedAt) || 0) - (Number(a.updatedAt) || 0) || (a.session < b.session ? -1 : a.session > b.session ? 1 : 0))
+      .slice(0, OBSERVE_ROW_LIMIT);
+  }
 }
 
 export async function inject(payload, { run = runCli } = {}) {

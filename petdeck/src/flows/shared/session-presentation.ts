@@ -8,6 +8,7 @@ const STATUS_LABEL_KEY: Record<SessionStatus, MessageKey> = {
   done: 'status.done',
   stuck: 'status.stuck',
   archived: 'status.archived',
+  unknown: 'status.unknown',
 }
 
 export function sessionStatusText(status: SessionStatus): string {
@@ -31,6 +32,7 @@ export function prioritizeSessions(sessions: Session[]): Session[] {
     ...sessions.filter((session) => session.status === 'waiting' || session.status === 'stuck'),
     ...sessions.filter((session) => session.status === 'active'),
     ...sessions.filter((session) => session.status === 'done'),
+    ...sessions.filter((session) => session.status === 'unknown'),
     ...sessions.filter((session) => session.status === 'archived'),
   ]
 }

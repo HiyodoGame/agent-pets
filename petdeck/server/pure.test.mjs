@@ -9,8 +9,22 @@ import { parseRun, mapServeStatus, parseServePayload, observe as opencodeObserve
 import { TIER, canInject, injectDecision, handoffPackage } from './tiers.mjs';
 import { createBus, toPetEventType } from './bus.mjs';
 import { createApp, writeSseFrame } from './bridge.mjs';
+import { RUNNING_STALE_MS, settleStaleStatus } from './adapters/shared.mjs';
 
 const J = (o) => JSON.stringify(o);
+
+test('shared stale settling: unfinished states expire after 60 minutes; settled and unknown rows stay untouched', () => {
+  const now = 1_000_000_000;
+  for (const status of ['running', 'waiting', 'stuck']) {
+    assert.equal(settleStaleStatus(status, now - 59 * 60_000, now), status);
+    assert.equal(settleStaleStatus(status, now - RUNNING_STALE_MS, now), status, 'the exact threshold is still fresh');
+    assert.equal(settleStaleStatus(status, now - 61 * 60_000, now), 'unknown');
+    assert.equal(settleStaleStatus(status, 0, now), status, 'missing time is not proof of staleness');
+  }
+  for (const status of ['done', 'idle', 'error', 'unknown']) {
+    assert.equal(settleStaleStatus(status, now - 61 * 60_000, now), status);
+  }
+});
 
 test('SSE slow consumers are disconnected at the bounded response queue', () => {
   const response = {
@@ -101,9 +115,10 @@ test('claude parseClaude: noise-only user lines never become the title', () => {
   assert.equal(r.title, '');
 });
 
-test('claude parseClaude: trailing user => waiting', () => {
+test('claude parseClaude: trailing ordinary user text stays running, never waiting', () => {
   const r = parseClaude([J({ type: 'user', message: { content: 'q' } })]);
-  assert.equal(r.status, 'waiting');
+  assert.equal(r.status, 'running');
+  assert.notEqual(r.status, 'waiting');
 });
 
 test('opencode parseRun: extracts text + sessionID', () => {
@@ -153,16 +168,16 @@ test('claude parseClaude: tool_result array content does not set waiting or clob
   assert.equal(r.lastMessage, 'checking the file');
 });
 
-test('claude parseClaude: real string user prompt sets waiting', () => {
+test('claude parseClaude: real string user prompt stays running, never waiting', () => {
   const r = parseClaude([J({ type: 'user', message: { content: 'please refactor this' } })]);
-  assert.equal(r.status, 'waiting');
+  assert.equal(r.status, 'running');
 });
 
 test('claude parseClaude: tool_result neither sets waiting nor blocks assistant lines from driving status', () => {
   const toolResult = J({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'tu_2', content: 'ok' }] } });
   const userPrompt = J({ type: 'user', message: { content: 'please refactor this' } });
-  // 真实用户输入后的 tool_result：不改变 waiting。
-  assert.equal(parseClaude([userPrompt, toolResult]).status, 'waiting');
+  // 真实用户输入后的 tool_result：仍是等待回复的 running，不是等待用户决策。
+  assert.equal(parseClaude([userPrompt, toolResult]).status, 'running');
   // tool_result 也不得挡住后续 assistant 行对状态的驱动。
   assert.equal(parseClaude([userPrompt, toolResult, ASSISTANT_LINE]).status, 'running');
   assert.equal(parseClaude([userPrompt, toolResult, ASSISTANT_LINE]).lastMessage, 'checking the file');
@@ -174,17 +189,17 @@ test('claude parseClaude: lastMessage takes assistant text only, never user stri
     J({ type: 'user', message: { content: 'my question' } }),
   ];
   const r = parseClaude(lines);
-  assert.equal(r.status, 'waiting');
+  assert.equal(r.status, 'running');
   assert.equal(r.lastMessage, 'checking the file');
 });
 
-// ---- Task 5: bridge —— waiting 状态变化产生 decision 事件（petType=decision 直达前端收件箱） ----
+// ---- Task 5: bridge —— 只有带真实 ask/notify 证据的 waiting 才产生 decision（petType=decision） ----
 
-test('bridge: waiting status transition emits a decision event', async () => {
+test('bridge: evidence-backed waiting status transition emits a decision event', async () => {
   let status = 'running';
   const adapters = [{
     id: 'claude', name: 'Claude', tier: 'full',
-    observe: () => [{ agent: 'claude', session: 's1.jsonl', status, lastMessage: 'which one?', cwd: '' }],
+    observe: () => [{ agent: 'claude', session: 's1.jsonl', status, lastMessage: 'which one?', cwd: '', ...(status === 'waiting' ? { ask: { toolUseId: 'ask-1', questions: [{ question: 'pick one' }] } } : {}) }],
     inject: () => Promise.resolve({ ok: true, response: '' }),
   }];
   const bus = createBus();

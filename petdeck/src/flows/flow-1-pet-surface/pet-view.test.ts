@@ -1,6 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { compactPetStatus, isRecentlyActive, notificationDecision, petEventText, petOverlayMode, sanitizePetEventText, shouldResetEventWatermark, summarizeSessions } from './pet-view.ts'
+import { coalescePetNotifications, compactPetStatus, isRecentlyActive, notificationDecision, petEventText, petOverlayMode, sanitizePetEventText, shouldResetEventWatermark, summarizeSessions } from './pet-view.ts'
+import type { PetEvent } from '../shared/types.ts'
 
 test('pet view: aggregates running, done, waiting and stuck independently', () => {
   const summary = summarizeSessions([
@@ -80,4 +81,26 @@ test('pet view: event summaries strip protocol markup and clamp to one readable 
   assert.ok(clean.includes('未来发布时间差异已修正'))
   assert.ok(Array.from(sanitizePetEventText('字'.repeat(400))).length <= 160)
   assert.equal(sanitizePetEventText('   '), '')
+})
+
+test('pet view: newly arrived events from one session collapse to one notification, preferring actionable events', () => {
+  const event = (id: string, sessionId: string, type: PetEvent['type']): PetEvent => ({
+    id, type, projectId: 'p1', sessionId, agentId: 'codex', agentName: 'Codex', projectName: 'App', sessionTitle: 'Task', text: '', timestamp: '2026-12-15T12:00:00.000Z', handled: false,
+  })
+  const added = [
+    event('e1', 's1', 'started'),
+    event('e2', 's2', 'started'),
+    event('e3', 's1', 'done'),
+    event('e4', 's2', 'decision'),
+    event('e5', 's3', 'started'),
+  ]
+  assert.deepEqual(coalescePetNotifications(added).map((item) => item.id), ['e3', 'e4', 'e5'])
+  assert.equal(coalescePetNotifications(added).length, 3)
+  assert.deepEqual(coalescePetNotifications([]), [])
+})
+
+test('pet view: neutral unknown rows do not add waiting or stuck attention', () => {
+  const summary = summarizeSessions([{ status: 'unknown' }, { status: 'unknown' }, { status: 'active' }])
+  assert.deepEqual(summary, { running: 1, done: 0, waiting: 0, stuck: 0 })
+  assert.equal(compactPetStatus('live', summary), 'running')
 })

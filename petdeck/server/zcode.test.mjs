@@ -37,7 +37,7 @@ test('mapZcodeSession: last_outcome mapping + running via fresh update', () => {
   assert.equal(mapZcodeSession({ last_outcome: null, time_updated: NOW - 3600000 }, NOW), 'unknown');
 });
 
-test('observe: reads fixture db via temp-copy opener, top-level only, usage summed, cap 5', async () => {
+test('observe: reads fixture db via temp-copy opener, top-level only, usage summed', async () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'petdeck-zcode-'));
   const zdir = path.join(home, '.zcode', 'cli', 'db');
   fs.mkdirSync(zdir, { recursive: true });

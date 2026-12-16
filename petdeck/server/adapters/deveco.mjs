@@ -12,7 +12,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { safeJson, settleRunningStatus } from './shared.mjs';
+import { safeJson, settleStaleStatus, OBSERVE_ROW_LIMIT } from './shared.mjs';
 
 export const id = 'deveco';
 export const name = 'DevEco Code';
@@ -22,7 +22,7 @@ export const tier = 'observe-only';
 export function mapDevecoStatus(lastAssistant, timeUpdated, now = Date.now()) {
   const completed = lastAssistant?.time?.completed;
   if (typeof completed === 'number') return 'done';
-  return settleRunningStatus('running', timeUpdated, now);
+  return settleStaleStatus('running', timeUpdated, now);
 }
 
 export function devecoDbPath(home = os.homedir()) {
@@ -50,7 +50,7 @@ function lastAssistantText(db, sessionId, messageId) {
   return '';
 }
 
-/** Observe top-level (non-archived) sessions, newest first, cap 5. */
+/** Observe top-level (non-archived) sessions, newest first (shared row cap). */
 export async function observe({
   home = process.env.PETDECK_OBSERVE_HOME || os.homedir(),
   now = Date.now(),
@@ -65,7 +65,7 @@ export async function observe({
     db = opener(copy);
     const sessions = db.prepare(`SELECT id, title, directory, time_created, time_updated,
       tokens_input, tokens_output, tokens_cache_read FROM session
-      WHERE parent_id IS NULL AND time_archived IS NULL ORDER BY time_updated DESC LIMIT 5`).all();
+      WHERE parent_id IS NULL AND time_archived IS NULL ORDER BY time_updated DESC LIMIT ${OBSERVE_ROW_LIMIT}`).all();
     const lastAssistant = db.prepare(`SELECT id, data FROM message
       WHERE session_id = ? AND data LIKE '%"role":"assistant"%'
       ORDER BY time_created DESC LIMIT 1`);

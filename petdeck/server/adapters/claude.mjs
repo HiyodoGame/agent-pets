@@ -3,7 +3,7 @@
 import os from 'node:os';
 import path from 'node:path';
 import { runCli, guardDash } from './exec.mjs';
-import { tailLines, latestFiles, safeJson, mtimeOf, settleRunningStatus } from './shared.mjs';
+import { tailLines, latestFiles, safeJson, mtimeOf, settleStaleStatus, OBSERVE_ROW_LIMIT } from './shared.mjs';
 import { handoffPackage } from '../tiers.mjs';
 import { computeUsageWindow } from '../usage-window.mjs';
 
@@ -55,8 +55,10 @@ export function parseClaude(lines) {
       if (typeof j.aiTitle === 'string' && j.aiTitle.trim()) title = j.aiTitle.trim();
     } else if (j.type === 'user') {
       // 只有 string content 才是真实用户输入；tool_result 等数组内容不改变状态。
+      // 用户发消息只说明对方在等回复，不是「等用户拍板」；等待必须由真实未配对 ask
+      // 或显式 notify 证明（observe 层负责）。
       if (typeof j.message?.content === 'string') {
-        status = 'waiting';
+        status = 'running';
         // 首个像样的用户提问才是兜底标题（图片占位/hook 反馈不是提问）。
         if (!title && looksLikePrompt(j.message.content)) title = j.message.content;
       }
@@ -136,7 +138,7 @@ export function parseHookEvents(lines, now = Date.now(), maxAgeMs = 30 * 60 * 10
 export function observe(now = Date.now()) {
   const home = process.env.PETDECK_OBSERVE_HOME || os.homedir();
   const dir = path.join(home, '.claude', 'projects');
-  const files = latestFiles(dir, (n) => n.endsWith('.jsonl'), 5);
+  const files = latestFiles(dir, (n) => n.endsWith('.jsonl'), OBSERVE_ROW_LIMIT);
   const hooks = parseHookEvents(tailLines(hookEventsFile(), 200), now);
   const out = [];
   const marks = [];
@@ -151,12 +153,25 @@ export function observe(now = Date.now()) {
     const ask = parsePendingAsk(tailLines(f, 600));
     // Notification hook 是权限确认/空闲等待的唯一可靠信号：jsonl 里看不到它。
     const notify = hooks.get(path.basename(f, '.jsonl'));
+    // 显式 notify 可能比文件 mtime 新；等待证据的有效期按两者中较新的时间算。
+    const waitingAt = Math.max(updatedAt || 0, Number(notify?.at) || 0);
+    let status = settleStaleStatus(r.status, updatedAt, now);
+    let askRow = ask ?? undefined;
+    let notifyRow = notify ?? undefined;
+    if (ask || notify) {
+      status = settleStaleStatus('waiting', waitingAt, now);
+      if (status !== 'waiting') {
+        // 过期的等待证据不能再驱动「等拍板」、待处理计数或提问卡片。
+        askRow = undefined;
+        notifyRow = undefined;
+      }
+    }
     out.push({
       agent: id, source: 'projects-jsonl', session: path.basename(f),
-      status: notify || ask ? 'waiting' : settleRunningStatus(r.status, updatedAt, now),
+      status,
       title: r.title.slice(0, 200), lastMessage: r.lastMessage.slice(0, 200), cwd: r.cwd,
       tokens: r.tokens, updatedAt: updatedAt || null,
-      ask: ask ?? undefined, notify: notify ?? undefined,
+      ask: askRow, notify: notifyRow,
     });
   }
   // 5h 窗口是账户级的（订阅限额不分会话）：跨全部扫描文件聚合，同一份结果挂到每行 claude 会话。

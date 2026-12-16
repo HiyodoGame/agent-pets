@@ -13,7 +13,7 @@ export type CapabilityTier = 'full' | 'observe-only' | 'manual'
 /** Agent 四态 + 空闲/离线（动效策略：思考/运行/完成/卡住） */
 export type AgentStatus = 'idle' | 'thinking' | 'running' | 'done' | 'stuck' | 'offline'
 
-export type SessionStatus = 'active' | 'waiting' | 'done' | 'stuck' | 'archived'
+export type SessionStatus = 'active' | 'waiting' | 'done' | 'stuck' | 'archived' | 'unknown'
 
 export type MessageRole = 'user' | 'agent' | 'system'
 

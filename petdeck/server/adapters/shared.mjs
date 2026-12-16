@@ -157,15 +157,23 @@ export function safeJson(line) {
  *  被永久当成 running，必须用真实写入时间兜底。 */
 export const RUNNING_STALE_MS = 60 * 60 * 1000;
 
+/** 每个本地来源单轮最多返回的会话数。上限留在共享常量里，避免各适配器再各自写死 5。 */
+export const OBSERVE_ROW_LIMIT = 50;
+
 /**
- * running 只有在最近有写入时才成立。updatedAt 缺失时不做推断（宁可按原状态），
+ * 未结算的状态（running / waiting / stuck）只有在最近有写入时才成立。
+ * updatedAt 缺失时不做推断（宁可按原状态），
  * 因为「没有时间证据」和「证据表明已中断」是两件事。
  */
-export function settleRunningStatus(status, updatedAt, now = Date.now(), staleMs = RUNNING_STALE_MS) {
-  if (status !== 'running') return status;
+export function settleStaleStatus(status, updatedAt, now = Date.now(), staleMs = RUNNING_STALE_MS) {
+  if (status !== 'running' && status !== 'waiting' && status !== 'stuck') return status;
   const at = Number(updatedAt);
   if (!Number.isFinite(at) || at <= 0) return status;
   return now - at > staleMs ? 'unknown' : status;
+}
+
+export function settleRunningStatus(status, updatedAt, now = Date.now(), staleMs = RUNNING_STALE_MS) {
+  return status === 'running' ? settleStaleStatus(status, updatedAt, now, staleMs) : status;
 }
 
 /** 文件 mtime（毫秒）；读不到返回 0。观察适配器用它作为会话的最后写入时间。 */

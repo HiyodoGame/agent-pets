@@ -11,7 +11,7 @@
 import os from 'node:os';
 import path from 'node:path';
 import { runCli, guardDash } from './exec.mjs';
-import { tailLines, headLines, latestFiles, safeJson, mtimeOf, settleRunningStatus } from './shared.mjs';
+import { tailLines, headLines, latestFiles, safeJson, mtimeOf, settleStaleStatus, OBSERVE_ROW_LIMIT } from './shared.mjs';
 import { handoffPackage } from '../tiers.mjs';
 
 export const id = 'codex';
@@ -67,7 +67,7 @@ export function parseRollout(lines) {
 export function observe({ now = Date.now() } = {}) {
   const home = process.env.PETDECK_OBSERVE_HOME || os.homedir();
   const dir = path.join(home, '.codex', 'sessions');
-  const files = latestFiles(dir, (n) => n.startsWith('rollout-') && n.endsWith('.jsonl'), 5);
+  const files = latestFiles(dir, (n) => n.startsWith('rollout-') && n.endsWith('.jsonl'), OBSERVE_ROW_LIMIT);
   const out = [];
   for (const f of files) {
     // head 取 session_meta（cwd/id 只在首行），tail 取当前回合状态。
@@ -78,7 +78,7 @@ export function observe({ now = Date.now() } = {}) {
     const updatedAt = mtimeOf(f);
     out.push({
       agent: id, source: 'rollout-jsonl', session: path.basename(f),
-      status: settleRunningStatus(r.status, updatedAt, now),
+      status: settleStaleStatus(r.status, updatedAt, now),
       title: r.title.slice(0, 200), lastMessage: r.lastMessage.slice(0, 200),
       turn: r.turn, cwd: r.cwd, updatedAt: updatedAt || null,
     });

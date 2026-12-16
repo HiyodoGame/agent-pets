@@ -90,7 +90,7 @@ test('decodeDshEvents: skips leading garbage, still decodes every frame', async 
   assert.equal(events[2].data.reason.kind, 'completed');
 });
 
-test('observe: walks real directory layout, newest-first cap 5, uses workspace slug as project', async () => {
+test('observe: walks real directory layout, newest-first, uses workspace slug as project', async () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'petdeck-dsh-'));
   const mk = (slug, id) => {
     const d = path.join(home, '.dsh', 'sessions', slug, id);
@@ -142,4 +142,24 @@ test('observe: corrupt zstd frame is skipped, session without events yields noth
   ]));
   const rows = await observe({ home, now: NOW });
   assert.equal(rows.length, 0, 'header-only session must not fabricate a row');
+});
+
+test('observe: quiet running and unanswered approval both expire without leaving a notify', async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'petdeck-dsh-stale-'));
+  const now = Date.now();
+  const old = new Date(now - 61 * 60_000);
+  for (const [id, events] of [
+    ['session-run', [{ type: 'session', data: { id: 'session-run' } }, { type: 'turn/start', data: { turn: 1 } }]],
+    ['session-ask', [{ type: 'session', data: { id: 'session-ask' } }, { type: 'turn/start', data: { turn: 1 } }, { type: 'approval/asked', data: { id: 'ap1', toolName: 'run_code' } }]],
+  ]) {
+    const dir = path.join(home, '.dsh', 'sessions', 'ws', id);
+    fs.mkdirSync(dir, { recursive: true });
+    const file = path.join(dir, 'session.v4.jsonl.zstd');
+    fs.writeFileSync(file, zstdSession(events));
+    fs.utimesSync(file, old, old);
+  }
+  const rows = await observe({ home, now });
+  assert.equal(rows.length, 2);
+  assert.deepEqual(rows.map((r) => r.status), ['unknown', 'unknown']);
+  assert.equal(rows[1].notify, undefined, 'an expired approval must not drive a decision');
 });

@@ -124,7 +124,7 @@ export function createRuntimeService({
   const adapterMap = adapters instanceof Map ? adapters : new Map(Object.entries(adapters));
   const active = new Map(); // taskId -> { runId, handle, agent }
   const launching = new Map(); // taskId -> agentId
-  const taskOperations = new Set(); // taskId -> non-exclusive async Git operation
+  const taskOperations = new Set(); // taskId -> exclusive accepted/merge/PR/cleanup/delete operation in flight
   const preparedRuns = new Map(); // runId -> { summary, artifacts } already collected
   let draining = false;
   let closed = false;
@@ -582,10 +582,21 @@ export function createRuntimeService({
     return true;
   }
 
+  // Adapters that cannot know the price send null/undefined/''. Treat those as
+  // "unknown" (leave cost_usd NULL) instead of coercing them to a reported 0.
+  function reportedCost(value) {
+    if (typeof value === 'number') return Number.isFinite(value) && value >= 0 ? value : null;
+    if (typeof value === 'string' && value.trim() !== '') {
+      const parsed = Number(value);
+      return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
+    }
+    return null;
+  }
+
   function usageFields(payload = {}) {
     const fields = {};
-    const cost = Number(payload.totalCostUsd);
-    if (Number.isFinite(cost) && cost >= 0) fields.cost_usd = cost;
+    const cost = reportedCost(payload.totalCostUsd);
+    if (cost != null) fields.cost_usd = cost;
     const usage = payload.usage && typeof payload.usage === 'object' ? payload.usage : {};
     const pick = (...values) => {
       for (const value of values) {
@@ -611,7 +622,8 @@ export function createRuntimeService({
     const byAgent = new Map();
     const byDay = new Map();
     for (const row of rows) {
-      const cost = Number(row.cost_usd) || 0;
+      const reported = reportedCost(row.cost_usd);
+      const cost = reported ?? 0;
       const tIn = Number(row.tokens_in) || 0;
       const tOut = Number(row.tokens_out) || 0;
       const tCache = Number(row.tokens_cache) || 0;
@@ -623,7 +635,7 @@ export function createRuntimeService({
       const agent = row.agent ?? 'unknown';
       const a = byAgent.get(agent) ?? { agent, runs: 0, costUsd: 0, tokensIn: 0, tokensOut: 0, tokensCache: 0, costReported: false };
       a.runs += 1; a.costUsd += cost; a.tokensIn += tIn; a.tokensOut += tOut; a.tokensCache += tCache;
-      if (row.cost_usd != null) a.costReported = true;
+      if (reported != null) a.costReported = true;
       byAgent.set(agent, a);
       const day = localDateString(new Date(Number(row.started_at)));
       const d = byDay.get(day) ?? { date: day, runs: 0, costUsd: 0, tokensIn: 0, tokensOut: 0, tokensCache: 0 };
@@ -638,7 +650,7 @@ export function createRuntimeService({
       totals,
       byAgent: [...byAgent.values()].map((row) => ({ ...row, costUsd: round(row.costUsd) })).sort((a, b) => b.costUsd - a.costUsd || b.tokensOut - a.tokensOut),
       byDay: [...byDay.values()].map((row) => ({ ...row, costUsd: round(row.costUsd) })).sort((a, b) => a.date.localeCompare(b.date)),
-      costReported: rows.some((row) => row.cost_usd != null),
+      costReported: rows.some((row) => reportedCost(row.cost_usd) != null),
     };
   }
 
@@ -1348,35 +1360,45 @@ export function createRuntimeService({
         throw error;
       }
     }
-    const created = [];
-    const refToTask = new Map();
-    for (const item of items) {
-      const task = createTask({
-        projectId: project.id,
-        title: item.title,
-        prompt: item.prompt,
-        acceptance: item.acceptance,
-        agent: item.agent,
-        permissionMode: 'acceptEdits',
-        allowUnisolated,
-        priority: item.priority,
+    // Creating tasks, wiring dependencies, consuming the pending proposal and writing
+    // the manager message are one unit. A failure (or a competing confirmation) must
+    // leave the proposal pending with no orphan tasks that a retry would duplicate.
+    const { created, updated, taskIds } = db.transaction(() => {
+      const currentProposal = db.getProposal(proposalId);
+      if (!currentProposal) throw new RuntimeError('PROPOSAL_NOT_FOUND', 'proposal not found', 404);
+      if (currentProposal.status !== 'pending') throw new RuntimeError('PROPOSAL_NOT_PENDING', 'proposal is no longer pending', 409);
+      const currentItems = normalizeProposalItems(parseJsonValue(currentProposal.items_json, []), DEFAULT_AGENT);
+      const createdTasks = [];
+      const refToTask = new Map();
+      for (const item of currentItems) {
+        const task = createTask({
+          projectId: project.id,
+          title: item.title,
+          prompt: item.prompt,
+          acceptance: item.acceptance,
+          agent: item.agent,
+          permissionMode: 'acceptEdits',
+          allowUnisolated,
+          priority: item.priority,
+        });
+        refToTask.set(item.ref, task);
+        createdTasks.push(task);
+      }
+      for (const item of currentItems) {
+        const task = refToTask.get(item.ref);
+        const dependencies = item.dependsOn.map((ref) => refToTask.get(ref)?.id).filter(Boolean);
+        if (dependencies.length) db.updateTask(task.id, { depends_on: JSON.stringify(dependencies) });
+      }
+      const ids = createdTasks.map((task) => task.id);
+      const confirmed = db.updateProposalIfStatus(proposalId, ['pending'], {
+        status: 'confirmed',
+        task_ids_json: JSON.stringify(ids),
+        confirmed_at: Date.now(),
       });
-      refToTask.set(item.ref, task);
-      created.push(task);
-    }
-    for (const item of items) {
-      const task = refToTask.get(item.ref);
-      const dependencies = item.dependsOn.map((ref) => refToTask.get(ref)?.id).filter(Boolean);
-      if (dependencies.length) db.updateTask(task.id, { depends_on: JSON.stringify(dependencies) });
-    }
-    const taskIds = created.map((task) => task.id);
-    const now = Date.now();
-    const updated = db.updateProposal(proposalId, {
-      status: 'confirmed',
-      task_ids_json: JSON.stringify(taskIds),
-      confirmed_at: now,
+      if (!confirmed) throw new RuntimeError('PROPOSAL_NOT_PENDING', 'proposal is no longer pending', 409);
+      db.insertManagerMessage({ role: 'system', content: '已确认提案「' + currentProposal.title + '」，创建 ' + ids.length + ' 个任务。', proposalId, projectId: currentProposal.project_id ?? null });
+      return { created: createdTasks, updated: db.getProposal(proposalId), taskIds: ids };
     });
-    db.insertManagerMessage({ role: 'system', content: '已确认提案「' + proposal.title + '」，创建 ' + taskIds.length + ' 个任务。', proposalId, projectId: proposal.project_id ?? null });
     const dispatched = [];
     if (start) {
       for (const createdTask of created) {
@@ -1732,10 +1754,17 @@ export function createRuntimeService({
     return project.base_branch || null;
   }
 
-  function assertTaskOperationFree(taskId) {
+  function acquireTaskOperation(taskId) {
     if (taskOperations.has(taskId)) {
       throw new RuntimeError('TASK_OPERATION_IN_PROGRESS', 'another task operation is still running; retry after it finishes', 409);
     }
+    taskOperations.add(taskId);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      taskOperations.delete(taskId);
+    };
   }
 
   async function assertWorktreeClean(task) {
@@ -1748,83 +1777,92 @@ export function createRuntimeService({
   }
 
   async function acceptTask(taskId) {
-    const task = requireTask(taskId);
-    releaseFinishedActive(taskId);
-    assertNotActive(taskId);
-    if (task.status !== 'review') throw new RuntimeError('TASK_NOT_IN_REVIEW', 'task is not waiting for acceptance', 409);
-    const project = requireProject(task.project_id);
-    const now = Date.now();
-    if (project.kind !== 'git') {
-      db.updateTask(taskId, { status: 'completed', reviewed_at: now, merge_token: null, merge_token_expires: null });
-      recordEvent('task.accepted', { merge_required: false }, { taskId, runId: null });
-      lifecycle('info', 'task.accepted', { taskId, mergeRequired: false });
-      scheduleDrain();
-      return { task: getTaskView(taskId), merge_required: false, merge_token: null, merge_token_expires: null };
+    const release = acquireTaskOperation(taskId);
+    try {
+      const task = requireTask(taskId);
+      releaseFinishedActive(taskId);
+      assertNotActive(taskId);
+      if (task.status !== 'review') throw new RuntimeError('TASK_NOT_IN_REVIEW', 'task is not waiting for acceptance', 409);
+      const project = requireProject(task.project_id);
+      const now = Date.now();
+      if (project.kind !== 'git') {
+        db.updateTask(taskId, { status: 'completed', reviewed_at: now, merge_token: null, merge_token_expires: null });
+        recordEvent('task.accepted', { merge_required: false }, { taskId, runId: null });
+        lifecycle('info', 'task.accepted', { taskId, mergeRequired: false });
+        scheduleDrain();
+        return { task: getTaskView(taskId), merge_required: false, merge_token: null, merge_token_expires: null };
+      }
+      await assertWorktreeClean(task);
+      const token = randomBytes(16).toString('hex');
+      const expiresAt = now + 10 * 60_000;
+      db.updateTask(taskId, {
+        status: 'pending_merge',
+        reviewed_at: now,
+        merge_token: token,
+        merge_token_expires: expiresAt,
+      });
+      recordEvent('task.accepted', { merge_required: true, merge_token_expires: expiresAt }, { taskId, runId: null });
+      lifecycle('info', 'task.accepted', { taskId, mergeRequired: true });
+      return {
+        task: getTaskView(taskId),
+        merge_required: true,
+        merge_token: token,
+        merge_token_expires: expiresAt,
+      };
+    } finally {
+      release();
     }
-    await assertWorktreeClean(task);
-    const token = randomBytes(16).toString('hex');
-    const expiresAt = now + 10 * 60_000;
-    db.updateTask(taskId, {
-      status: 'pending_merge',
-      reviewed_at: now,
-      merge_token: token,
-      merge_token_expires: expiresAt,
-    });
-    recordEvent('task.accepted', { merge_required: true, merge_token_expires: expiresAt }, { taskId, runId: null });
-    lifecycle('info', 'task.accepted', { taskId, mergeRequired: true });
-    return {
-      task: getTaskView(taskId),
-      merge_required: true,
-      merge_token: token,
-      merge_token_expires: expiresAt,
-    };
   }
 
   async function rejectTask(taskId, { feedback, agent = null } = {}) {
-    assertTaskOperationFree(taskId);
-    const task = requireTask(taskId);
-    releaseFinishedActive(taskId);
-    assertNotActive(taskId);
-    if (!['review', 'pending_merge'].includes(task.status)) {
-      throw new RuntimeError('TASK_NOT_IN_REVIEW', 'task is not waiting for acceptance', 409);
+    const release = acquireTaskOperation(taskId);
+    try {
+      const task = requireTask(taskId);
+      releaseFinishedActive(taskId);
+      assertNotActive(taskId);
+      if (!['review', 'pending_merge'].includes(task.status)) {
+        throw new RuntimeError('TASK_NOT_IN_REVIEW', 'task is not waiting for acceptance', 409);
+      }
+      if (task.pr_number && task.pr_state === 'OPEN') {
+        throw new RuntimeError('PR_OPEN', 'close the pull request before rejecting the task', 409);
+      }
+      const text = requireText(feedback, 'feedback', 4000);
+      const nextAgent = agent ? requireAgent(agent).id : task.agent;
+      const sameAgent = nextAgent === task.agent;
+      const resume = sameAgent && Boolean(task.session_id);
+      const prompt = resume
+        ? '用户验收后打回了这轮工作。\n打回意见：' + text + '\n请针对以上意见继续修改，完成后给出新的总结。'
+        : '用户验收后打回了上一轮工作，请重新完成这个任务。\n\n原始任务要求：\n' + task.prompt
+          + '\n\n上一轮总结：\n' + (task.summary || '（无）')
+          + '\n\n打回意见：\n' + text
+          + '\n\n请针对打回意见完成修改，并避免重复上一轮的问题。';
+      db.updateTask(taskId, {
+        status: 'ready',
+        agent: nextAgent,
+        session_id: resume ? task.session_id : null,
+        last_feedback: text,
+        reject_count: Number(task.reject_count ?? 0) + 1,
+        reviewed_at: null,
+        merged_at: null,
+        merge_token: null,
+        merge_token_expires: null,
+      });
+      recordEvent('task.rejected', {
+        feedback: text.slice(0, 500),
+        agent: nextAgent,
+        resume,
+      }, { taskId, runId: null });
+      lifecycle('info', 'task.rejected', { taskId, agent: nextAgent, resume, rejects: Number(task.reject_count ?? 0) + 1 });
+      const refreshed = requireTask(taskId);
+      if (!hasCapacity(nextAgent)) {
+        queueTask(refreshed, { resume, prompt, reason: 'rejected' });
+      } else {
+        await launch(taskId, { resume, prompt });
+      }
+      return getTaskDetail(taskId);
+    } finally {
+      release();
     }
-    if (task.pr_number && task.pr_state === 'OPEN') {
-      throw new RuntimeError('PR_OPEN', 'close the pull request before rejecting the task', 409);
-    }
-    const text = requireText(feedback, 'feedback', 4000);
-    const nextAgent = agent ? requireAgent(agent).id : task.agent;
-    const sameAgent = nextAgent === task.agent;
-    const resume = sameAgent && Boolean(task.session_id);
-    const prompt = resume
-      ? '用户验收后打回了这轮工作。\n打回意见：' + text + '\n请针对以上意见继续修改，完成后给出新的总结。'
-      : '用户验收后打回了上一轮工作，请重新完成这个任务。\n\n原始任务要求：\n' + task.prompt
-        + '\n\n上一轮总结：\n' + (task.summary || '（无）')
-        + '\n\n打回意见：\n' + text
-        + '\n\n请针对打回意见完成修改，并避免重复上一轮的问题。';
-    db.updateTask(taskId, {
-      status: 'ready',
-      agent: nextAgent,
-      session_id: resume ? task.session_id : null,
-      last_feedback: text,
-      reject_count: Number(task.reject_count ?? 0) + 1,
-      reviewed_at: null,
-      merged_at: null,
-      merge_token: null,
-      merge_token_expires: null,
-    });
-    recordEvent('task.rejected', {
-      feedback: text.slice(0, 500),
-      agent: nextAgent,
-      resume,
-    }, { taskId, runId: null });
-    lifecycle('info', 'task.rejected', { taskId, agent: nextAgent, resume, rejects: Number(task.reject_count ?? 0) + 1 });
-    const refreshed = requireTask(taskId);
-    if (!hasCapacity(nextAgent)) {
-      queueTask(refreshed, { resume, prompt, reason: 'rejected' });
-    } else {
-      await launch(taskId, { resume, prompt });
-    }
-    return getTaskDetail(taskId);
   }
 
   async function mergePreviewForTask(taskId) {
@@ -1843,51 +1881,54 @@ export function createRuntimeService({
   }
 
   async function authorizeMerge(taskId) {
-    assertTaskOperationFree(taskId);
-    const task = requireTask(taskId);
-    releaseFinishedActive(taskId);
-    assertNotActive(taskId);
-    if (task.status !== 'pending_merge') {
-      throw new RuntimeError('TASK_NOT_PENDING_MERGE', 'task is not waiting for merge', 409);
+    const release = acquireTaskOperation(taskId);
+    try {
+      const task = requireTask(taskId);
+      releaseFinishedActive(taskId);
+      assertNotActive(taskId);
+      if (task.status !== 'pending_merge') {
+        throw new RuntimeError('TASK_NOT_PENDING_MERGE', 'task is not waiting for merge', 409);
+      }
+      const project = requireProject(task.project_id);
+      if (project.kind !== 'git') throw new RuntimeError('NOT_GIT_PROJECT', 'this project is not a git repository', 409);
+      const token = randomBytes(16).toString('hex');
+      const expiresAt = Date.now() + 10 * 60_000;
+      db.updateTask(taskId, { merge_token: token, merge_token_expires: expiresAt });
+      recordEvent('task.merge_authorized', { merge_token_expires: expiresAt }, { taskId, runId: null });
+      return {
+        task: getTaskView(taskId),
+        merge_required: true,
+        merge_token: token,
+        merge_token_expires: expiresAt,
+      };
+    } finally {
+      release();
     }
-    const project = requireProject(task.project_id);
-    if (project.kind !== 'git') throw new RuntimeError('NOT_GIT_PROJECT', 'this project is not a git repository', 409);
-    const token = randomBytes(16).toString('hex');
-    const expiresAt = Date.now() + 10 * 60_000;
-    db.updateTask(taskId, { merge_token: token, merge_token_expires: expiresAt });
-    recordEvent('task.merge_authorized', { merge_token_expires: expiresAt }, { taskId, runId: null });
-    return {
-      task: getTaskView(taskId),
-      merge_required: true,
-      merge_token: token,
-      merge_token_expires: expiresAt,
-    };
   }
 
   async function mergeTask(taskId, { token } = {}) {
-    const task = requireTask(taskId);
-    releaseFinishedActive(taskId);
-    assertNotActive(taskId);
-    if (task.status !== 'pending_merge') {
-      throw new RuntimeError('TASK_NOT_PENDING_MERGE', 'task is not waiting for merge', 409);
-    }
-    if (task.pr_number) {
-      throw new RuntimeError('PR_EXISTS', 'task is tracked by a pull request; sync the PR instead of merging locally', 409);
-    }
-    if (!task.merge_token || !tokenMatches(task.merge_token, token)) {
-      throw new RuntimeError('MERGE_TOKEN_INVALID', 'merge authorization is missing or invalid', 409);
-    }
-    if (!task.merge_token_expires || Number(task.merge_token_expires) < Date.now()) {
-      throw new RuntimeError('MERGE_TOKEN_EXPIRED', 'merge authorization expired; accept the task again', 409);
-    }
-    const project = requireProject(task.project_id);
-    if (project.kind !== 'git') throw new RuntimeError('NOT_GIT_PROJECT', 'this project is not a git repository', 409);
-    if (!task.branch) throw new RuntimeError('NO_BRANCH', 'task has no branch to merge', 409);
-    const base = mergeBase(project);
-    if (!base) throw new RuntimeError('NO_BASE_BRANCH', 'project base branch is not recorded', 409);
-    assertTaskOperationFree(taskId);
-    taskOperations.add(taskId);
+    const release = acquireTaskOperation(taskId);
     try {
+      const task = requireTask(taskId);
+      releaseFinishedActive(taskId);
+      assertNotActive(taskId);
+      if (task.status !== 'pending_merge') {
+        throw new RuntimeError('TASK_NOT_PENDING_MERGE', 'task is not waiting for merge', 409);
+      }
+      if (task.pr_number) {
+        throw new RuntimeError('PR_EXISTS', 'task is tracked by a pull request; sync the PR instead of merging locally', 409);
+      }
+      if (!task.merge_token || !tokenMatches(task.merge_token, token)) {
+        throw new RuntimeError('MERGE_TOKEN_INVALID', 'merge authorization is missing or invalid', 409);
+      }
+      if (!task.merge_token_expires || Number(task.merge_token_expires) < Date.now()) {
+        throw new RuntimeError('MERGE_TOKEN_EXPIRED', 'merge authorization expired; accept the task again', 409);
+      }
+      const project = requireProject(task.project_id);
+      if (project.kind !== 'git') throw new RuntimeError('NOT_GIT_PROJECT', 'this project is not a git repository', 409);
+      if (!task.branch) throw new RuntimeError('NO_BRANCH', 'task has no branch to merge', 409);
+      const base = mergeBase(project);
+      if (!base) throw new RuntimeError('NO_BASE_BRANCH', 'project base branch is not recorded', 409);
       // Legacy rows may predate the auto-commit guard. Never merge or clean up a
       // branch while its task worktree still contains uncommitted delivery.
       await assertWorktreeClean(task);
@@ -1931,27 +1972,31 @@ export function createRuntimeService({
       scheduleDrain();
       return getTaskDetail(taskId);
     } finally {
-      taskOperations.delete(taskId);
+      release();
     }
   }
 
   async function abandonMerge(taskId) {
-    assertTaskOperationFree(taskId);
-    const task = requireTask(taskId);
-    assertNotActive(taskId);
-    if (task.status !== 'pending_merge') throw new RuntimeError('TASK_NOT_PENDING_MERGE', 'task is not waiting for merge', 409);
-    if (task.pr_number && task.pr_state === 'OPEN') {
-      throw new RuntimeError('PR_OPEN', 'close the pull request before abandoning the merge', 409);
+    const release = acquireTaskOperation(taskId);
+    try {
+      const task = requireTask(taskId);
+      assertNotActive(taskId);
+      if (task.status !== 'pending_merge') throw new RuntimeError('TASK_NOT_PENDING_MERGE', 'task is not waiting for merge', 409);
+      if (task.pr_number && task.pr_state === 'OPEN') {
+        throw new RuntimeError('PR_OPEN', 'close the pull request before abandoning the merge', 409);
+      }
+      db.updateTask(taskId, {
+        status: 'completed',
+        merged_at: null,
+        merge_token: null,
+        merge_token_expires: null,
+      });
+      recordEvent('task.merge_abandoned', { branch: task.branch }, { taskId, runId: null });
+      scheduleDrain();
+      return getTaskDetail(taskId);
+    } finally {
+      release();
     }
-    db.updateTask(taskId, {
-      status: 'completed',
-      merged_at: null,
-      merge_token: null,
-      merge_token_expires: null,
-    });
-    recordEvent('task.merge_abandoned', { branch: task.branch }, { taskId, runId: null });
-    scheduleDrain();
-    return getTaskDetail(taskId);
   }
 
   function prNumberFromUrl(url) {
@@ -2025,25 +2070,24 @@ export function createRuntimeService({
   }
 
   async function createPullRequest(taskId, { title = null, body = '', draft = false } = {}) {
-    assertTaskOperationFree(taskId);
-    const task = requireTask(taskId);
-    releaseFinishedActive(taskId);
-    assertNotActive(taskId);
-    if (task.status !== 'pending_merge') {
-      throw new RuntimeError('TASK_NOT_PENDING_MERGE', 'accept the task before creating a pull request', 409);
-    }
-    if (task.pr_number) throw new RuntimeError('PR_EXISTS', 'task already has a pull request', 409);
-    const project = requireProject(task.project_id);
-    if (project.kind !== 'git') throw new RuntimeError('NOT_GIT_PROJECT', 'this project is not a git repository', 409);
-    if (!task.branch) throw new RuntimeError('NO_BRANCH', 'task has no branch to publish', 409);
-    await assertWorktreeClean(task);
-    await githubRemote(project);
-    const base = mergeBase(project) || await currentBranch(project.path);
-    if (!base) throw new RuntimeError('NO_BASE_BRANCH', 'project base branch is not recorded', 409);
-    const prTitle = requireText(title || task.title, 'title', 200);
-    const prBody = typeof body === 'string' ? body.slice(0, 60_000) : '';
-    taskOperations.add(taskId);
+    const release = acquireTaskOperation(taskId);
     try {
+      const task = requireTask(taskId);
+      releaseFinishedActive(taskId);
+      assertNotActive(taskId);
+      if (task.status !== 'pending_merge') {
+        throw new RuntimeError('TASK_NOT_PENDING_MERGE', 'accept the task before creating a pull request', 409);
+      }
+      if (task.pr_number) throw new RuntimeError('PR_EXISTS', 'task already has a pull request', 409);
+      const project = requireProject(task.project_id);
+      if (project.kind !== 'git') throw new RuntimeError('NOT_GIT_PROJECT', 'this project is not a git repository', 409);
+      if (!task.branch) throw new RuntimeError('NO_BRANCH', 'task has no branch to publish', 409);
+      await assertWorktreeClean(task);
+      await githubRemote(project);
+      const base = mergeBase(project) || await currentBranch(project.path);
+      if (!base) throw new RuntimeError('NO_BASE_BRANCH', 'project base branch is not recorded', 409);
+      const prTitle = requireText(title || task.title, 'title', 200);
+      const prBody = typeof body === 'string' ? body.slice(0, 60_000) : '';
       const push = await commandRunner('git', ['-C', project.path, 'push', '-u', 'origin', task.branch], { timeout: 120_000 });
       if (push.error || push.status !== 0) {
         throw new RuntimeError('PR_PUSH_FAILED', 'git push failed (' + (push.summary || 'unknown') + ')', 409);
@@ -2079,7 +2123,7 @@ export function createRuntimeService({
         };
       }
     } finally {
-      taskOperations.delete(taskId);
+      release();
     }
   }
 
@@ -2095,7 +2139,17 @@ export function createRuntimeService({
     return pullRequestView(task, project, { sync: false });
   }
 
-  async function cleanupTask(taskId, { discard = false } = {}) {    const task = requireTask(taskId);
+  async function cleanupTask(taskId, options = {}) {
+    const release = acquireTaskOperation(taskId);
+    try {
+      return await cleanupTaskBody(taskId, options);
+    } finally {
+      release();
+    }
+  }
+
+  async function cleanupTaskBody(taskId, { discard = false } = {}) {
+    const task = requireTask(taskId);
     assertNotActive(taskId);
     if (!['merged', 'completed', 'stopped', 'failed'].includes(task.status)) {
       throw new RuntimeError('TASK_NOT_CLEANABLE', 'task must be merged, completed, stopped or failed before cleanup', 409);
@@ -2194,7 +2248,20 @@ export function createRuntimeService({
     } else {
       text = requireText(answer, 'answer', 4000);
     }
-    const updated = db.updateDecision(decision.id, { status: 'answered', answer: text, answered_at: Date.now() });
+    // Answering is a one-shot transition: a second (possibly concurrent) answer must
+    // not overwrite the first one or emit a duplicate continuation event.
+    const changed = db.updateDecisionIfStatus(decision.id, ['pending', 'expired'], {
+      status: 'answered',
+      answer: text,
+      answered_at: Date.now(),
+    });
+    if (!changed) {
+      const current = db.getDecision(decision.id);
+      if (!current) throw new RuntimeError('DECISION_NOT_FOUND', 'decision not found', 404);
+      if (current.status === 'answered') throw new RuntimeError('DECISION_ANSWERED', 'decision already answered', 409);
+      throw new RuntimeError('DECISION_EXPIRED', 'decision is no longer pending', 409);
+    }
+    const updated = db.getDecision(decision.id);
     recordEvent('decision.answered', { decisionId: decision.id, answer: text }, { taskId: task.id, runId: decision.run_id });
     lifecycle('info', 'decision.answered', { taskId: task.id, decisionId: decision.id, option: optionIndex != null });
     const prompt = '用户对你提出的问题「' + decision.question + '」做出了选择：' + text + '\n请基于这个决定继续完成任务。';
@@ -2210,32 +2277,37 @@ export function createRuntimeService({
   }
 
   async function deleteTask(taskId, { discard = false } = {}) {
-    const task = requireTask(taskId);
-    assertNotActive(taskId);
-    if (['running', 'waiting', 'paused', 'review', 'pending_merge'].includes(task.status)) {
-      throw new RuntimeError('TASK_DELETE_BLOCKED', 'stop the task and resolve its review/merge before deleting it', 409);
-    }
-    if (task.worktree_path || task.branch) {
-      if (!['merged', 'completed', 'stopped', 'failed'].includes(task.status)) {
-        throw new RuntimeError('TASK_DELETE_REQUIRES_CLEANUP', 'clean up this task worktree before deleting it', 409);
+    const release = acquireTaskOperation(taskId);
+    try {
+      const task = requireTask(taskId);
+      assertNotActive(taskId);
+      if (['running', 'waiting', 'paused', 'review', 'pending_merge'].includes(task.status)) {
+        throw new RuntimeError('TASK_DELETE_BLOCKED', 'stop the task and resolve its review/merge before deleting it', 409);
       }
-      await cleanupTask(taskId, { discard });
+      if (task.worktree_path || task.branch) {
+        if (!['merged', 'completed', 'stopped', 'failed'].includes(task.status)) {
+          throw new RuntimeError('TASK_DELETE_REQUIRES_CLEANUP', 'clean up this task worktree before deleting it', 409);
+        }
+        await cleanupTaskBody(taskId, { discard });
+      }
+      const runs = db.listRuns(taskId);
+      for (const artifact of db.listArtifacts(taskId)) removeStoredArtifact(db, artifact);
+      try { fs.rmSync(path.join(artifactRoot, taskId), { recursive: true, force: true }); } catch { /* best effort */ }
+      for (const run of runs) {
+        try { fs.rmSync(path.join(transcriptRoot, run.id), { recursive: true, force: true }); } catch { /* best effort */ }
+      }
+      for (const other of db.listTasks()) {
+        const deps = parseJsonArray(other.depends_on);
+        if (!deps.includes(taskId)) continue;
+        db.updateTask(other.id, { depends_on: JSON.stringify(deps.filter((id) => id !== taskId)) });
+      }
+      db.deleteTaskCascade(taskId);
+      lifecycle('info', 'task.deleted', { taskId });
+      scheduleDrain();
+      return { ok: true, taskId };
+    } finally {
+      release();
     }
-    const runs = db.listRuns(taskId);
-    for (const artifact of db.listArtifacts(taskId)) removeStoredArtifact(db, artifact);
-    try { fs.rmSync(path.join(artifactRoot, taskId), { recursive: true, force: true }); } catch { /* best effort */ }
-    for (const run of runs) {
-      try { fs.rmSync(path.join(transcriptRoot, run.id), { recursive: true, force: true }); } catch { /* best effort */ }
-    }
-    for (const other of db.listTasks()) {
-      const deps = parseJsonArray(other.depends_on);
-      if (!deps.includes(taskId)) continue;
-      db.updateTask(other.id, { depends_on: JSON.stringify(deps.filter((id) => id !== taskId)) });
-    }
-    db.deleteTaskCascade(taskId);
-    lifecycle('info', 'task.deleted', { taskId });
-    scheduleDrain();
-    return { ok: true, taskId };
   }
 
   function deleteProject(projectId) {

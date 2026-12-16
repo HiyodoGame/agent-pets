@@ -102,7 +102,18 @@ export function createSupervisor({ onEvent = () => {}, onExit = () => {}, platfo
     let stderr = '';
     let closed = false;
     let stderrTimer = null;
+    // A run can be stopped from several entry points at once. They all share one
+    // pending stop promise so a later call cannot orphan the first caller's resolver.
+    let stopPromise = null;
     let stopResolve = null;
+    let stopTimer = null;
+
+    // Release whoever is waiting on stop (if anyone) and disarm the escalation
+    // timer. Idempotent: finish, timeout and repeat stop() calls may all reach it.
+    function settleStop() {
+      if (stopTimer) { clearTimeout(stopTimer); stopTimer = null; }
+      if (stopResolve) { const resolve = stopResolve; stopResolve = null; resolve(); }
+    }
 
     const emit = (type, payload) => {
       try { onEvent(type, payload, { runId, taskId }); }
@@ -213,7 +224,7 @@ export function createSupervisor({ onEvent = () => {}, onExit = () => {}, platfo
       } catch (e) {
         logger.error?.('[petdeck-runtime] exit handler failed:', e?.message ?? e);
       } finally {
-        if (stopResolve) { const resolveStop = stopResolve; stopResolve = null; resolveStop(); }
+        settleStop();
       }
     }
 
@@ -224,18 +235,23 @@ export function createSupervisor({ onEvent = () => {}, onExit = () => {}, platfo
         try { resumeImpl(h.pid, { platform }); } catch { /* best effort */ }
         h.paused = false;
       }
-      return new Promise((resolve) => {
-        stopResolve = resolve;
-        killTree(h.pid, child).catch(() => {});
-        const timer = setTimeout(() => {
-          if (platform !== 'win32' && h.pid) {
-            try { killGroupImpl(h.pid, 'SIGKILL'); } catch { /* group already gone */ }
-          }
-          try { child.kill('SIGKILL'); } catch { /* ignore */ }
-          resolve();
-        }, killTimeoutMs);
-        timer.unref?.();
-      });
+      // Concurrent callers join the in-flight stop instead of replacing its resolver
+      // or firing a second kill/timer. Once settled, later calls get the settled
+      // promise back (harmless): the process is already closing or was escalated.
+      if (stopPromise) return stopPromise;
+      stopPromise = new Promise((resolve) => { stopResolve = resolve; });
+      killTree(h.pid, child).catch(() => {});
+      if (closed) return stopPromise;
+      stopTimer = setTimeout(() => {
+        stopTimer = null;
+        if (platform !== 'win32' && h.pid) {
+          try { killGroupImpl(h.pid, 'SIGKILL'); } catch { /* group already gone */ }
+        }
+        try { child.kill('SIGKILL'); } catch { /* ignore */ }
+        settleStop();
+      }, killTimeoutMs);
+      stopTimer.unref?.();
+      return stopPromise;
     }
 
     return handle;

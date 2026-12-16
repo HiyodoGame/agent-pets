@@ -1409,8 +1409,11 @@ input[type="checkbox"]:not(.pd-switch) {
 .observed-card-top { display: flex; align-items: center; gap: var(--pd-space-2); }
 .observed-dot { inline-size: 0.5rem; block-size: 0.5rem; flex: none; border-radius: 50%; background: var(--color-text-tertiary); }
 .observed-dot[data-state="running"] { background: var(--color-success); }
+.observed-dot[data-state="waiting"] { background: var(--color-warning); }
+.observed-dot[data-state="done"] { background: var(--color-success); opacity: 0.6; }
 .observed-dot[data-state="idle"] { background: var(--color-text-tertiary); }
 .observed-dot[data-state="error"] { background: var(--color-error); }
+.observed-dot[data-state="unknown"] { background: var(--color-text-quaternary); }
 .observed-agent { color: var(--color-text-secondary); font-size: 0.6875rem; font-weight: 600; }
 .observed-state { margin-inline-start: auto; color: var(--color-text-tertiary); font-size: 0.6875rem; }
 .observed-title { overflow: hidden; font-size: var(--font-size-sm); text-overflow: ellipsis; white-space: nowrap; }

@@ -11,7 +11,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { latestFiles, rethrowReadFault, safeJson } from './shared.mjs';
+import { latestFiles, rethrowReadFault, safeJson, settleStaleStatus, OBSERVE_ROW_LIMIT } from './shared.mjs';
 
 export const id = 'gemini';
 export const name = 'Gemini CLI';
@@ -77,8 +77,8 @@ export function parseGeminiSession(text) {
   return { status, title, lastMessage, tokens, session: meta.sessionId ?? '', kind: meta.kind ?? '' };
 }
 
-/** Observe the newest main-agent sessions (cap 5). Missing root => [] (source absent). */
-export async function observe({ home = process.env.PETDECK_OBSERVE_HOME || os.homedir() } = {}) {
+/** Observe the newest main-agent sessions (shared row cap). Missing root => [] (source absent). */
+export async function observe({ home = process.env.PETDECK_OBSERVE_HOME || os.homedir(), now = Date.now() } = {}) {
   const root = path.join(home, '.gemini', 'tmp');
   const files = latestFiles(root, (n) => n.startsWith('session-') && (n.endsWith('.jsonl') || n.endsWith('.json')), 500);
   const out = [];
@@ -91,16 +91,17 @@ export async function observe({ home = process.env.PETDECK_OBSERVE_HOME || os.ho
     if (r.kind === 'subagent') continue;
     if (r.status === 'unknown' && !r.lastMessage && !r.title) continue;
     const project = path.basename(path.dirname(path.dirname(f)));
+    // 没有显式回合结束事件，running 只能靠最近写入证明；静默超时后不再冒称运行中。
     const row = {
       agent: id, source: 'gemini-session-jsonl',
       session: r.session || path.basename(f).replace(/\.jsonl?$/, ''),
       title: r.title.slice(0, 200), projectId: project, projectName: project,
-      status: r.status, lastMessage: r.lastMessage.slice(0, 200), turn: '',
+      status: settleStaleStatus(r.status, st.mtimeMs, now), lastMessage: r.lastMessage.slice(0, 200), turn: '',
       path: f, updatedAt: st.mtimeMs,
     };
     if (r.tokens) row.tokens = r.tokens;
     out.push(row);
-    if (out.length >= 5) break;
+    if (out.length >= OBSERVE_ROW_LIMIT) break;
   }
   return out;
 }

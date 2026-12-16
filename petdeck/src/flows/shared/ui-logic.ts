@@ -157,12 +157,12 @@ export function nextRateLimit(seconds: number | null): number | null {
 // ---- 会话状态映射：unknown / 未识别状态绝不冒充 active（运行中） ----
 
 const SESSION_STATUS_MAP: Record<string, SessionStatus> = {
-  done: 'done', running: 'active', stuck: 'stuck', waiting: 'waiting', unknown: 'waiting',
+  done: 'done', running: 'active', stuck: 'stuck', waiting: 'waiting', unknown: 'unknown',
 }
 
-/** 真实观察状态 → 会话展示状态；任何未知值按 waiting 展示，绝不谎报「运行中」。 */
+/** 真实观察状态 → 会话展示状态；任何未知值保持中性 unknown，既不谎报「运行中」，也不冒充等待拍板。 */
 export function mapSessionStatus(raw: string): SessionStatus {
-  return SESSION_STATUS_MAP[raw] ?? 'waiting'
+  return SESSION_STATUS_MAP[raw] ?? 'unknown'
 }
 
 // ---- 事件水位线：以 (timestamp, 同毫秒 id 集合) 识别新事件，列表恒满 50 条被截断时也成立 ----

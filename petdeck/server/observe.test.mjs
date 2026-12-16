@@ -12,14 +12,17 @@ import {
   sanitizeTranscriptText, trackObservePoll,
 } from './observe.mjs';
 
-test('mapObserveState: running/stuck/done/waiting collapse to three UI states', () => {
+test('mapObserveState: running/waiting/done/idle/error stay distinct; unknown is neutral', () => {
   assert.equal(mapObserveState('running'), 'running');
   assert.equal(mapObserveState('stuck'), 'error');
   assert.equal(mapObserveState('error'), 'error');
-  assert.equal(mapObserveState('done'), 'idle');
-  assert.equal(mapObserveState('waiting'), 'idle');
-  assert.equal(mapObserveState('unknown'), 'idle');
-  assert.equal(mapObserveState(undefined), 'idle');
+  assert.equal(mapObserveState('failed'), 'error');
+  assert.equal(mapObserveState('waiting'), 'waiting');
+  assert.equal(mapObserveState('done'), 'done');
+  assert.equal(mapObserveState('idle'), 'idle');
+  assert.equal(mapObserveState('unknown'), 'unknown');
+  assert.equal(mapObserveState('garbage'), 'unknown');
+  assert.equal(mapObserveState(undefined), 'unknown');
 });
 
 test('isObserveOnly: full agents are excluded, unknown agents default to observe-only', () => {
@@ -168,6 +171,42 @@ test('buildObserveSnapshot: external claude/codex rows stay visible unless owned
   assert.equal(snap.agents.some((agent) => agent.id === 'claude'), false, 'read-only remote rows do not make Claude an observe source');
   const index = buildTranscriptIndex([{ ...sessions[0], path: '/must/not/read' }]);
   assert.equal(index.size, 0, 'remote paths are never local transcript targets');
+});
+
+test('buildObserveSnapshot: waiting requires ask/notify evidence and keeps its own UI state', () => {
+  const sessions = [
+    { agent: 'claude', session: 'ask', status: 'waiting', updatedAt: 600, ask: { toolUseId: 'a1' } },
+    { agent: 'codex', session: 'notify', status: 'waiting', updatedAt: 500, notify: { message: 'approval', at: 500 } },
+    { agent: 'claude', session: 'bare', status: 'waiting', updatedAt: 400 },
+    { agent: 'cursor', session: 'idle', status: 'idle', updatedAt: 300 },
+    { agent: 'cursor', session: 'done', status: 'done', updatedAt: 200 },
+    { agent: 'cursor', session: 'garbage', status: 'busy-doing-what', updatedAt: 100 },
+  ];
+  const snap = buildObserveSnapshot({ sessions, now: 1000 });
+  assert.deepEqual(
+    snap.sessions.map((row) => [row.session, row.status, row.state]),
+    [
+      ['ask', 'waiting', 'waiting'],
+      ['notify', 'waiting', 'waiting'],
+      ['bare', 'unknown', 'unknown'],
+      ['idle', 'idle', 'idle'],
+      ['done', 'done', 'done'],
+      ['garbage', 'busy-doing-what', 'unknown'],
+    ],
+  );
+  assert.deepEqual(snap.sessions[0].ask, { toolUseId: 'a1' });
+  assert.deepEqual(snap.sessions[1].notify, { message: 'approval', at: 500 });
+});
+
+test('buildObserveSnapshot: eight active sessions all remain in the default snapshot', () => {
+  const sessions = Array.from({ length: 8 }, (_, i) => ({
+    agent: 'codex', session: `s${i}`, status: 'running', updatedAt: 1000 - i, lastMessage: `work ${i}`,
+  }));
+  const snap = buildObserveSnapshot({ sessions, now: 1000 });
+  assert.equal(snap.total, 8);
+  assert.equal(snap.sessions.length, 8);
+  assert.equal(snap.sessions.filter((row) => row.state === 'running').length, 8);
+  assert.deepEqual(snap.sessions.map((row) => row.session), ['s0', 's1', 's2', 's3', 's4', 's5', 's6', 's7']);
 });
 
 test('trackObservePoll: counts successes/failures and captures row write times', () => {
