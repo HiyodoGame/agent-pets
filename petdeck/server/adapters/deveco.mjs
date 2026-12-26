@@ -12,7 +12,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { safeJson, settleStaleStatus, OBSERVE_ROW_LIMIT } from './shared.mjs';
+import { safeJson, settleStaleStatus, memoParseAsync, statSignature, OBSERVE_ROW_LIMIT } from './shared.mjs';
 
 export const id = 'deveco';
 export const name = 'DevEco Code';
@@ -58,44 +58,48 @@ export async function observe({
 } = {}) {
   const src = devecoDbPath(home);
   if (!fs.existsSync(src)) return []; // not installed: legitimately empty
-  const copy = await copyDbToTemp(src);
-  const rows = [];
-  let db;
-  try {
-    db = opener(copy);
-    const sessions = db.prepare(`SELECT id, title, directory, time_created, time_updated,
-      tokens_input, tokens_output, tokens_cache_read FROM session
-      WHERE parent_id IS NULL AND time_archived IS NULL ORDER BY time_updated DESC LIMIT ${OBSERVE_ROW_LIMIT}`).all();
-    const lastAssistant = db.prepare(`SELECT id, data FROM message
-      WHERE session_id = ? AND data LIKE '%"role":"assistant"%'
-      ORDER BY time_created DESC LIMIT 1`);
-    for (const s of sessions) {
-      const m = lastAssistant.get(s.id);
-      const msg = m ? safeJson(m.data) : null;
-      rows.push({
-        agent: id,
-        source: 'deveco-sqlite',
-        session: s.id,
-        title: String(s.title ?? '').slice(0, 200),
-        status: mapDevecoStatus(msg, Number(s.time_updated) || null, now),
-        lastMessage: m ? lastAssistantText(db, s.id, m.id).slice(0, 200) : '',
-        cwd: typeof s.directory === 'string' ? s.directory : '',
-        turn: '',
-        tokens: {
-          input: Number(s.tokens_input) || 0,
-          output: Number(s.tokens_output) || 0,
-          cacheRead: Number(s.tokens_cache_read) || 0,
-        },
-        path: src,
-        updatedAt: Number(s.time_updated) || null,
-      });
+  // 每轮把整库复制到临时目录再查询是本机第二贵的来源（实测约 0.6s/轮）。db/wal/shm
+  // 都没变时复用上轮查询结果，只保留与时间无关的原始行；状态在 memo 外按 now 判定。
+  const raw = await memoParseAsync(src, statSignature([src, `${src}-wal`, `${src}-shm`]), async () => {
+    const copy = await copyDbToTemp(src);
+    const out = [];
+    let db;
+    try {
+      db = opener(copy);
+      const sessions = db.prepare(`SELECT id, title, directory, time_created, time_updated,
+        tokens_input, tokens_output, tokens_cache_read FROM session
+        WHERE parent_id IS NULL AND time_archived IS NULL ORDER BY time_updated DESC LIMIT ${OBSERVE_ROW_LIMIT}`).all();
+      const lastAssistant = db.prepare(`SELECT id, data FROM message
+        WHERE session_id = ? AND data LIKE '%"role":"assistant"%'
+        ORDER BY time_created DESC LIMIT 1`);
+      for (const s of sessions) {
+        const m = lastAssistant.get(s.id);
+        out.push({ s, msg: m ? safeJson(m.data) : null, text: m ? lastAssistantText(db, s.id, m.id) : '' });
+      }
+    } finally {
+      try { db?.close?.(); } finally {
+        fs.rmSync(path.dirname(copy), { recursive: true, force: true });
+      }
     }
-  } finally {
-    try { db?.close?.(); } finally {
-      fs.rmSync(path.dirname(copy), { recursive: true, force: true });
-    }
-  }
-  return rows;
+    return out;
+  });
+  return raw.map(({ s, msg, text }) => ({
+    agent: id,
+    source: 'deveco-sqlite',
+    session: s.id,
+    title: String(s.title ?? '').slice(0, 200),
+    status: mapDevecoStatus(msg, Number(s.time_updated) || null, now),
+    lastMessage: text.slice(0, 200),
+    cwd: typeof s.directory === 'string' ? s.directory : '',
+    turn: '',
+    tokens: {
+      input: Number(s.tokens_input) || 0,
+      output: Number(s.tokens_output) || 0,
+      cacheRead: Number(s.tokens_cache_read) || 0,
+    },
+    path: src,
+    updatedAt: Number(s.time_updated) || null,
+  }));
 }
 
 export function inject() {

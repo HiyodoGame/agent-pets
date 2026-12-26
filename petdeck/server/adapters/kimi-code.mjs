@@ -17,7 +17,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { basenameAny, latestFiles, rethrowReadFault, tailLines, safeJson, mtimeOf, settleStaleStatus, OBSERVE_ROW_LIMIT } from './shared.mjs';
+import { basenameAny, latestFiles, latestFilesThrottled, rethrowReadFault, tailLines, safeJson, mtimeOf, settleStaleStatus, cachedParse, memoParse, statSignature, OBSERVE_ROW_LIMIT } from './shared.mjs';
 
 export const id = 'kimi-code';
 export const name = 'Kimi Code';
@@ -91,20 +91,27 @@ export function parseKimi(lines, _now = Date.now()) {
 
 /** v2 store: read the newest state.json files, then each session's wire tail. */
 function observeV2(root, now = Date.now()) {
-  const files = latestFiles(path.join(root, 'sessions'), (n) => n === 'state.json', OBSERVE_ROW_LIMIT);
+  const files = latestFilesThrottled(path.join(root, 'sessions'), (n) => n === 'state.json', OBSERVE_ROW_LIMIT, now);
   const out = [];
   for (const f of files) {
-    let state;
-    try { state = JSON.parse(fs.readFileSync(f, 'utf8')); }
-    catch (error) { rethrowReadFault(error); continue; }
-    if (!state || state.archived === true) continue;
     const dir = path.dirname(f);
     const wire = path.join(dir, 'agents', 'main', 'wire.jsonl');
-    let r = { status: 'unknown', lastMessage: '', tokens: { input: 0, output: 0, cacheRead: 0 } };
-    if (fs.existsSync(wire)) {
-      try { r = parseKimiWire(tailLines(wire, 600)); }
-      catch (error) { rethrowReadFault(error); /* malformed session content keeps its state.json fallback */ }
-    }
+    // state.json 与 wire.jsonl 一起做签名：任一文件变化都会重新解析，未变化则复用
+    // 上轮结果（每轮只 stat，不读盘）。状态过期判断在 memo 外按 now 做。
+    const parsed = memoParse(f, statSignature([f, wire]), () => {
+      let state;
+      try { state = JSON.parse(fs.readFileSync(f, 'utf8')); }
+      catch (error) { rethrowReadFault(error); return null; }
+      let r = { status: 'unknown', lastMessage: '', tokens: { input: 0, output: 0, cacheRead: 0 } };
+      if (fs.existsSync(wire)) {
+        try { r = parseKimiWire(tailLines(wire, 600)); }
+        catch (error) { rethrowReadFault(error); /* malformed session content keeps its state.json fallback */ }
+      }
+      return { state, r };
+    });
+    if (!parsed) continue;
+    const { state, r } = parsed;
+    if (!state || state.archived === true) continue;
     const title = String(state.title ?? '').trim() || String(state.lastPrompt ?? '').trim();
     if (r.status === 'unknown' && !r.lastMessage && !title) continue;
     const cwd = typeof state.cwd === 'string' ? state.cwd : '';
@@ -122,7 +129,7 @@ function observeV2(root, now = Date.now()) {
       status: settleStaleStatus(r.status, updatedAt, now),
       lastMessage: r.lastMessage.slice(0, 200), turn: '',
       cwd, projectId: projectDir, projectName: cwd ? basenameAny(cwd) : slug,
-      tokens: r.tokens, path: fs.existsSync(wire) ? wire : f, updatedAt: updatedAt || null,
+      tokens: { ...r.tokens }, path: fs.existsSync(wire) ? wire : f, updatedAt: updatedAt || null,
     });
     if (out.length >= OBSERVE_ROW_LIMIT) break;
   }
@@ -135,12 +142,18 @@ function observeLegacy(home, now) {
   const files = latestFiles(dir, (n) => n === 'context.jsonl', OBSERVE_ROW_LIMIT);
   const out = [];
   for (const f of files) {
-    let text, st;
-    try { text = fs.readFileSync(f, 'utf8'); st = fs.statSync(f); } catch { continue; }
-    const r = parseKimi(text.split('\n'), now);
+    const parsed = cachedParse(f, () => {
+      try {
+        const text = fs.readFileSync(f, 'utf8');
+        const st = fs.statSync(f);
+        return { r: parseKimi(text.split('\n'), now), mtimeMs: st.mtimeMs };
+      } catch { return null; }
+    });
+    if (!parsed) continue;
+    const { r, mtimeMs } = parsed;
     if (r.status === 'unknown' && !r.lastMessage) continue;
     const project = path.basename(path.dirname(path.dirname(f)));
-    out.push({ agent: id, source: 'kimi-jsonl', session: path.basename(path.dirname(f)), title: r.title.slice(0, 200), projectId: project, projectName: project, status: settleStaleStatus(r.status, st.mtimeMs, now), lastMessage: r.lastMessage.slice(0, 200), turn: '', tokens: { total: r.tokens }, path: f, updatedAt: st.mtimeMs });
+    out.push({ agent: id, source: 'kimi-jsonl', session: path.basename(path.dirname(f)), title: r.title.slice(0, 200), projectId: project, projectName: project, status: settleStaleStatus(r.status, mtimeMs, now), lastMessage: r.lastMessage.slice(0, 200), turn: '', tokens: { total: r.tokens }, path: f, updatedAt: mtimeMs });
   }
   return out;
 }

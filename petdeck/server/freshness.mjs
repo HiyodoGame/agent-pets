@@ -13,6 +13,12 @@ export async function pollOnce(adapters, lastGood, now, options = {}) {
   const sources = {};
   const lg = new Map(lastGood);
   for (const a of adapters) {
+    // A synchronous adapter blocks the event loop for its whole run, and `await` on a
+    // non-promise only yields to the microtask queue — pending HTTP/SSE work would wait
+    // for the entire poll. Yielding to the macrotask queue between adapters lets the
+    // bridge answer /api/health and friends in between (measured 2026-12-25: without
+    // this, health p50 was 4.2s and the UI showed "offline" permanently).
+    await new Promise((resolve) => setImmediate(resolve));
     try {
       const rows = await a.observe(a.id === 'remote' && options.remoteHosts !== undefined ? { hosts: options.remoteHosts } : undefined);
       lg.set(a.id, { at: now, rows });

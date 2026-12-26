@@ -187,3 +187,81 @@ export function mtimeOf(file) {
 export function basenameAny(value) {
   return path.posix.basename(String(value ?? '').replace(/\\/g, '/'));
 }
+
+// ------------------------------------------------------------ parse memo ----
+// Observe runs every 5s over the same files. Reading and parsing an unchanged
+// session file again is pure waste, and with the shared row cap at 50 it blocked
+// the bridge event loop for seconds per poll (measured 2026-12-25: ~3.1s per poll
+// on a real machine, which made the UI time out and show "offline").
+// The memo is keyed by file signature (mtime + size), so a changed file is always
+// re-read. Values MUST be time-independent: anything derived from `now` (staleness
+// settling, freshness fallbacks) has to be applied by the caller outside the memo.
+// Callers must not mutate a memoized value — copy small objects into their rows.
+const PARSE_CACHE_MAX = 4000;
+const parseCache = new Map(); // key -> { signature, value }
+
+/** mtime+size per file; a missing file contributes a stable token so the memo still
+ *  applies and is invalidated the moment the file appears. Real stat faults throw
+ *  (the caller's source must be marked stale, not silently emptied). */
+export function statSignature(files) {
+  const parts = [];
+  for (const file of files) {
+    try {
+      const st = fs.statSync(file);
+      parts.push(`${st.mtimeMs}:${st.size}`);
+    } catch (error) {
+      if (error?.code !== 'ENOENT' && error?.code !== 'ENOTDIR') throw error;
+      parts.push('missing');
+    }
+  }
+  return parts.join('|');
+}
+
+/** Memoize a synchronous, time-independent parse. A throwing compute caches nothing. */
+export function memoParse(key, signature, compute) {
+  const hit = parseCache.get(key);
+  if (hit && hit.signature === signature) return hit.value;
+  const value = compute();
+  if (parseCache.size >= PARSE_CACHE_MAX) parseCache.clear();
+  parseCache.set(key, { signature, value });
+  return value;
+}
+
+/** Async variant for the sqlite adapters (temp copy + queries). No in-flight dedupe:
+ *  the bridge never runs two polls at once. */
+export async function memoParseAsync(key, signature, compute) {
+  const hit = parseCache.get(key);
+  if (hit && hit.signature === signature) return hit.value;
+  const value = await compute();
+  if (parseCache.size >= PARSE_CACHE_MAX) parseCache.clear();
+  parseCache.set(key, { signature, value });
+  return value;
+}
+
+/** Memoize a parse of one file. */
+export function cachedParse(file, compute) {
+  return memoParse(file, statSignature([file]), compute);
+}
+
+/** Test/lifecycle hook: forget every memoized parse. */
+export function clearParseCache() {
+  parseCache.clear();
+  walkCache.clear();
+}
+
+// ------------------------------------------------------- walk throttle ----
+// latestFiles stats every candidate to sort by mtime. On a large session tree that
+// walk alone can cost most of a poll (kimi-code v2 on this machine: ~640 state.json
+// across 68 directories, ~0.8s of stats per walk), so the file list is reused for
+// minIntervalMs. Trade-off: a new session can appear up to minIntervalMs late
+// instead of one poll late. Per-file parsing still revalidates on every poll.
+const walkCache = new Map(); // dir -> { at, files }
+
+/** latestFiles with a per-directory minimum interval between full walks. */
+export function latestFilesThrottled(dir, pred, limit = 20, now = Date.now(), minIntervalMs = 10_000) {
+  const hit = walkCache.get(dir);
+  if (hit && now - hit.at < minIntervalMs) return hit.files;
+  const files = latestFiles(dir, pred, limit, now);
+  walkCache.set(dir, { at: now, files });
+  return files;
+}

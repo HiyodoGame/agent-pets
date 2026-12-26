@@ -3,7 +3,7 @@
 import os from 'node:os';
 import path from 'node:path';
 import { runCli, guardDash } from './exec.mjs';
-import { tailLines, latestFiles, safeJson, mtimeOf, settleStaleStatus, OBSERVE_ROW_LIMIT } from './shared.mjs';
+import { tailLines, latestFiles, safeJson, mtimeOf, settleStaleStatus, cachedParse, OBSERVE_ROW_LIMIT } from './shared.mjs';
 import { handoffPackage } from '../tiers.mjs';
 import { computeUsageWindow } from '../usage-window.mjs';
 
@@ -144,13 +144,18 @@ export function observe(now = Date.now()) {
   const marks = [];
   for (const f of files) {
     // 用量为观察窗口（尾部 N 行）内的聚合值，不是会话全历史——UI 需据此标注。
-    const r = parseClaude(tailLines(f, 400));
+    // 一个文件只读一次尾部窗口，状态与未配对 ask 从同一批行得出；未变化的文件
+    // 直接复用上轮解析结果（mtime+size 签名），不再重复读盘与 JSON.parse。
+    const parsed = cachedParse(f, () => {
+      const lines = tailLines(f, 600);
+      return { r: parseClaude(lines.slice(-400)), ask: parsePendingAsk(lines) };
+    });
+    const { r, ask } = parsed;
     marks.push(...r.usageMarks);
     if (r.status === 'unknown' && !r.lastMessage) continue;
     // 文件 mtime 才是这一轮 turn 的最后写入时间：running 必须在最近仍被写入，
     // 否则一个被中断的旧 turn 会永久显示「运行中」（kimi 适配器踩过同样的坑）。
     const updatedAt = mtimeOf(f);
-    const ask = parsePendingAsk(tailLines(f, 600));
     // Notification hook 是权限确认/空闲等待的唯一可靠信号：jsonl 里看不到它。
     const notify = hooks.get(path.basename(f, '.jsonl'));
     // 显式 notify 可能比文件 mtime 新；等待证据的有效期按两者中较新的时间算。
@@ -170,7 +175,7 @@ export function observe(now = Date.now()) {
       agent: id, source: 'projects-jsonl', session: path.basename(f),
       status,
       title: r.title.slice(0, 200), lastMessage: r.lastMessage.slice(0, 200), cwd: r.cwd,
-      tokens: r.tokens, updatedAt: updatedAt || null,
+      tokens: { ...r.tokens }, updatedAt: updatedAt || null,
       ask: askRow, notify: notifyRow,
     });
   }

@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
-import { latestFiles, rethrowReadFault, settleStaleStatus, OBSERVE_ROW_LIMIT } from './shared.mjs';
+import { latestFiles, rethrowReadFault, settleStaleStatus, cachedParse, OBSERVE_ROW_LIMIT } from './shared.mjs';
 
 export const id = 'dsh';
 export const name = 'DeepSeek Harness';
@@ -85,20 +85,26 @@ export async function observe({ home = process.env.PETDECK_OBSERVE_HOME || os.ho
   const files = latestFiles(dir, (n) => n === 'session.v4.jsonl.zstd', OBSERVE_ROW_LIMIT);
   const out = [];
   for (const f of files) {
-    let buf, st;
-    try { buf = fs.readFileSync(f); st = fs.statSync(f); }
-    catch (error) { rethrowReadFault(error); continue; }
-    let events;
-    try { events = decodeDshEvents(buf); }
-    catch { continue; } // 单文件损坏只跳过该会话，不让整个适配器故障（freshness 契约保留）
-    const r = parseDshEvents(events, now);
+    // zstd 整文件解码是本机最贵的单个来源（实测 50 个文件约 1.4s/轮）。未变化的文件
+    // 复用上轮解析结果（mtime+size 签名），只保留派生后的小对象，不缓存解码事件。
+    const parsed = cachedParse(f, () => {
+      let buf, st;
+      try { buf = fs.readFileSync(f); st = fs.statSync(f); }
+      catch (error) { rethrowReadFault(error); return null; }
+      let events;
+      try { events = decodeDshEvents(buf); }
+      catch { return null; } // 单文件损坏只跳过该会话，不让整个适配器故障（freshness 契约保留）
+      return { r: parseDshEvents(events, now), mtimeMs: st.mtimeMs };
+    });
+    if (!parsed) continue;
+    const { r, mtimeMs } = parsed;
     if (r.status === 'unknown' && !r.lastMessage && !r.title) continue;
     // approval/asked 是 dsh 的真实等待证据；桥接层只认带证据的 waiting。
-    const status = settleStaleStatus(r.status, st.mtimeMs, now);
+    const status = settleStaleStatus(r.status, mtimeMs, now);
     const notify = status === 'waiting' && r.approval
-      ? { message: `等待批准：${r.approval.toolName || '工具调用'}`, type: 'approval', at: st.mtimeMs }
+      ? { message: `等待批准：${r.approval.toolName || '工具调用'}`, type: 'approval', at: mtimeMs }
       : undefined;
-    out.push({ agent: id, source: 'dsh-zstd', session: r.session || path.basename(path.dirname(f)), title: r.title, status, lastMessage: r.lastMessage.slice(0, 200), turn: r.turn, cwd: r.cwd, path: f, updatedAt: st.mtimeMs, notify });
+    out.push({ agent: id, source: 'dsh-zstd', session: r.session || path.basename(path.dirname(f)), title: r.title, status, lastMessage: r.lastMessage.slice(0, 200), turn: r.turn, cwd: r.cwd, path: f, updatedAt: mtimeMs, notify });
   }
   return out;
 }

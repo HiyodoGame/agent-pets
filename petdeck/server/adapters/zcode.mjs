@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { safeJson, settleStaleStatus, OBSERVE_ROW_LIMIT } from './shared.mjs';
+import { safeJson, settleStaleStatus, memoParseAsync, statSignature, OBSERVE_ROW_LIMIT } from './shared.mjs';
 
 export const id = 'zcode';
 export const name = 'zcode';
@@ -47,44 +47,50 @@ async function copyDbToTemp(srcDir, tmpBase = os.tmpdir()) {
 export async function observe({ home = process.env.PETDECK_OBSERVE_HOME || os.homedir(), now = Date.now(), opener = (f) => new DatabaseSync(f) } = {}) {
   const dbDir = path.join(home, '.zcode', 'cli', 'db');
   fs.accessSync(dbDir); // throws ENOENT = real fault (freshness keeps stale)
-  const copy = await copyDbToTemp(dbDir);
-  let rows = [];
-  let db;
-  try {
-    db = opener(copy);
-    const sessions = db.prepare(`SELECT id, title, directory, time_updated, last_outcome FROM session
-      WHERE time_deleted IS NULL AND parent_id IS NULL ORDER BY time_updated DESC LIMIT ${OBSERVE_ROW_LIMIT}`).all();
-    const usageStmt = db.prepare(`SELECT
-      COALESCE(SUM(input_tokens),0) AS input, COALESCE(SUM(output_tokens),0) AS output,
-      COALESCE(SUM(cache_read_input_tokens),0) AS cacheRead
-      FROM turn_usage WHERE session_id = ?`);
-    const lastMsgStmt = db.prepare(`SELECT p.data FROM part p
-      JOIN message m ON m.id = p.message_id AND m.session_id = p.session_id
-      WHERE p.session_id = ? AND m.time_created = (
-        SELECT MAX(time_created) FROM message WHERE session_id = ? AND data LIKE '%"role":"assistant"%')
-      ORDER BY p.sequence DESC`);
-    for (const s of sessions) {
-      const usage = usageStmt.get(s.id) ?? { input: 0, output: 0, cacheRead: 0 };
-      let lastMessage = '';
-      for (const p of lastMsgStmt.all(s.id, s.id)) {
-        const j = safeJson(typeof p === 'object' ? p.data : p);
-        if (j?.type === 'text' && j.text) { lastMessage = j.text; break; }
+  const dbFile = path.join(dbDir, 'db.sqlite');
+  // db/wal/shm 都没变时复用上轮查询结果（每轮不再复制整库）；只保留与时间无关的
+  // 原始行，状态在 memo 外按 now 判定。
+  const raw = await memoParseAsync(dbFile, statSignature([dbFile, `${dbFile}-wal`, `${dbFile}-shm`]), async () => {
+    const copy = await copyDbToTemp(dbDir);
+    const out = [];
+    let db;
+    try {
+      db = opener(copy);
+      const sessions = db.prepare(`SELECT id, title, directory, time_updated, last_outcome FROM session
+        WHERE time_deleted IS NULL AND parent_id IS NULL ORDER BY time_updated DESC LIMIT ${OBSERVE_ROW_LIMIT}`).all();
+      const usageStmt = db.prepare(`SELECT
+        COALESCE(SUM(input_tokens),0) AS input, COALESCE(SUM(output_tokens),0) AS output,
+        COALESCE(SUM(cache_read_input_tokens),0) AS cacheRead
+        FROM turn_usage WHERE session_id = ?`);
+      const lastMsgStmt = db.prepare(`SELECT p.data FROM part p
+        JOIN message m ON m.id = p.message_id AND m.session_id = p.session_id
+        WHERE p.session_id = ? AND m.time_created = (
+          SELECT MAX(time_created) FROM message WHERE session_id = ? AND data LIKE '%"role":"assistant"%')
+        ORDER BY p.sequence DESC`);
+      for (const s of sessions) {
+        const usage = usageStmt.get(s.id) ?? { input: 0, output: 0, cacheRead: 0 };
+        let lastMessage = '';
+        for (const p of lastMsgStmt.all(s.id, s.id)) {
+          const j = safeJson(typeof p === 'object' ? p.data : p);
+          if (j?.type === 'text' && j.text) { lastMessage = j.text; break; }
+        }
+        out.push({ s, usage, lastMessage });
       }
-      // 沙箱会话的目录不是用户项目 => 留空（前端归到「未识别项目」），不编造归属。
-      const cwd = isSandboxDirectory(s.directory) ? '' : (s.directory ?? '');
-      rows.push({
-        agent: id, source: 'zcode-sqlite', session: s.id, title: s.title ?? '', cwd,
-        status: mapZcodeSession(s, now), lastMessage: String(lastMessage).slice(0, 200), turn: '',
-        tokens: { input: usage.input, output: usage.output, cacheRead: usage.cacheRead },
-        path: path.join(dbDir, 'db.sqlite'), updatedAt: Number(s.time_updated) || null,
-      });
+    } finally {
+      try { db?.close?.(); } finally {
+        fs.rmSync(path.dirname(copy), { recursive: true, force: true });
+      }
     }
-  } finally {
-    try { db?.close?.(); } finally {
-      fs.rmSync(path.dirname(copy), { recursive: true, force: true });
-    }
-  }
-  return rows;
+    return out;
+  });
+  return raw.map(({ s, usage, lastMessage }) => ({
+    agent: id, source: 'zcode-sqlite', session: s.id, title: s.title ?? '',
+    // 沙箱会话的目录不是用户项目 => 留空（前端归到「未识别项目」），不编造归属。
+    cwd: isSandboxDirectory(s.directory) ? '' : (s.directory ?? ''),
+    status: mapZcodeSession(s, now), lastMessage: String(lastMessage).slice(0, 200), turn: '',
+    tokens: { input: usage.input, output: usage.output, cacheRead: usage.cacheRead },
+    path: dbFile, updatedAt: Number(s.time_updated) || null,
+  }));
 }
 
 export function inject() {
