@@ -6,7 +6,12 @@
 
 ## [未发布]
 
-暂无未发布的变更。
+以下变更已合入 `master`，**不在 `1.0.0-rc.2` 安装包内**，随下一候选发布；本轮不 bump 版本。
+
+### 修复
+
+- **观察轮询不再阻塞事件循环（可用性）**：观察适配器按 `path + mtime + size` 记忆解析结果，未变化的文件每轮只 stat、不再读盘与 `JSON.parse`；`pollOnce` 在适配器之间让出宏任务队列，HTTP/SSE 请求可以插进来；Claude 每轮只读一次尾部窗口（状态与未配对 ask 共用同一批行）；kimi-code v2 的目录遍历（实测 643 个 `state.json`）改为最多每 10 秒一次；DSH 只缓存派生结果、不缓存解码事件，ZCode / DevEco 在 db/wal/shm 未变时不再复制整库。本机真实数据实测（Web 真实模式 + 同代码 bridge，2026-12-26）：`/api/health` 稳态 p50 由 4.2s 降到 17ms、30 秒超时由 7/40 降到 0/40，冷启动由 8–9s 降到 2.1s；真实模式控制台 30 秒内被前端超时中止的请求由 46 个降到 0 个，标题栏由 Offline 变为 Live。边界：kimi-code 的目录遍历仍每 10 秒阻塞 0.8–1.7s（结构化方案是把整轮 poll 移入 worker_threads 或改异步遍历）；新会话最多延迟 10 秒出现；未在安装版 Tauri 复测。**rc.2 含会话上限 50 但不含本修复，在本机会复现全站离线。**
+- **opencode CLI 解析（可用性）**：观察适配器、诊断探测与托管运行适配器共用一个 CLI 解析器，候选为 `opencode`、`opencode-cli` 与 `%APPDATA%\rune-opencode.stable\cli\<版本>\opencode-cli.exe`（按版本目录 mtime 取最新），解析结果按 `run` 实现缓存，注入的假实现互不影响。本机实测（2026-12-26，Rune 桌面版 2.6.7，命令名不在 PATH）：`/api/observe/sessions` 中 opencode 由 0 条变为 48 条（3 running / 37 done / 10 unknown），`/api/runtime/status` 显示 opencode `detected=true`、`version=2.6.7`，托管适配器 `command` 指向真实可执行文件（此前托管 opencode 在本机同样无法启动）。新增 `server/opencode-cli.test.mjs`（5 例），并更新两处假定「第一次调用就是会话列表 / 注入本身」的旧断言。边界：仅本机验证，未在安装版 Tauri 复测；深探测 `/api/runtime/status` 约 6s（既有行为，解析只多一次 `--version`）。
 
 ## [1.0.0-rc.2] — 2026-12-16
 
