@@ -11,7 +11,7 @@
 import os from 'node:os';
 import path from 'node:path';
 import { runCli, guardDash } from './exec.mjs';
-import { tailLines, headLines, latestFiles, safeJson, mtimeOf, settleStaleStatus, OBSERVE_ROW_LIMIT } from './shared.mjs';
+import { tailLines, headLines, latestFiles, safeJson, mtimeOf, settleStaleStatus, cachedParse, OBSERVE_ROW_LIMIT } from './shared.mjs';
 import { handoffPackage } from '../tiers.mjs';
 
 export const id = 'codex';
@@ -73,7 +73,8 @@ export function observe({ now = Date.now() } = {}) {
     // head 取 session_meta（cwd/id 只在首行），tail 取当前回合状态。
     // head 必须够长：session_meta 在第 1 行，而首个 UserMessage（标题来源）实测固定
     // 落在第 9–13 行；只读 8 行时标题会空。长会话的用户提问也在前 60 行内。
-    const r = parseRollout([...headLines(f, 60), ...tailLines(f, 400)]);
+    // 未变化的文件复用上轮解析结果（mtime+size 签名），状态过期判断在 memo 外按 now 做。
+    const r = cachedParse(f, () => parseRollout([...headLines(f, 60), ...tailLines(f, 400)]));
     if (r.status === 'unknown' && !r.lastMessage && !r.title) continue;
     const updatedAt = mtimeOf(f);
     out.push({

@@ -12,6 +12,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { deflateRawSync } from 'node:zlib';
 import { runCli } from './adapters/exec.mjs';
+import { resolveOpenCodeCli } from './adapters/opencode.mjs';
 
 const PROBE_TTL_MS = 60_000;
 const PROBE_TIMEOUT_MS = 2_000;
@@ -64,17 +65,21 @@ export function redactObject(value, depth = 0) {
 /**
  * Probe one CLI: resolve it on PATH and run `--version`. Failures are data, not
  * errors — a missing agent is a legitimate state the status card must render.
+ * `opencode` is resolved through its candidate list first: the desktop build ships
+ * `opencode-cli.exe` outside PATH (2026-12-26), so a plain `opencode --version`
+ * reports "not installed" on a machine where opencode is running.
  */
 export async function probeCli(command, { timeout = PROBE_TIMEOUT_MS, run = runCli } = {}) {
   if (!command) return { command: null, detected: false, version: null };
+  const target = command === 'opencode' ? ((await resolveOpenCodeCli(run)) ?? command) : command;
   let result;
   try {
-    const r = await run(command, ['--version'], { timeout });
+    const r = await run(target, ['--version'], { timeout });
     const text = String(r?.stdout || '').trim();
     const version = VERSION_RE.exec(text)?.[1] ?? null;
-    result = { command, detected: !r?.error && (r?.status === 0 || Boolean(text)), version };
+    result = { command: target, detected: !r?.error && (r?.status === 0 || Boolean(text)), version };
   } catch {
-    result = { command, detected: false, version: null };
+    result = { command: target, detected: false, version: null };
   }
   return result;
 }

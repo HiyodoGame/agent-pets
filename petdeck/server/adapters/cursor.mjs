@@ -6,7 +6,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { latestFiles, rethrowReadFault, safeJson, settleStaleStatus, OBSERVE_ROW_LIMIT } from './shared.mjs';
+import { latestFiles, rethrowReadFault, safeJson, settleStaleStatus, cachedParse, OBSERVE_ROW_LIMIT } from './shared.mjs';
 
 export const id = 'cursor';
 export const name = 'Cursor';
@@ -46,11 +46,9 @@ function extractText(content) {
   return '';
 }
 
-/** Pure: parse a Cursor agent transcript JSONL.
- *  Rules (verified on real files): turn_ended.status=success => done; error/aborted/
- *  interrupted => stuck; a new user message starts a new turn (clears the previous
- *  terminal); no terminal + fresh mtime => running; otherwise unknown. */
-export function parseCursorTranscript(lines, { mtimeMs = Date.now(), now = Date.now() } = {}) {
+/** Time-independent scan of a Cursor transcript: raw turn signals only. Status needs
+ *  `now` (freshness), so it is derived separately — see cursorStatus. */
+export function scanCursorTranscript(lines) {
   let terminal = null;
   let lastRole = '';
   let firstUser = '';
@@ -70,11 +68,22 @@ export function parseCursorTranscript(lines, { mtimeMs = Date.now(), now = Date.
       if (text) lastAssistant = text;
     }
   }
-  let status = 'unknown';
-  if (terminal === 'success') status = 'done';
-  else if (terminal === 'error' || terminal === 'aborted' || terminal === 'interrupted') status = 'stuck';
-  else if (terminal == null && lastRole && now - mtimeMs < RUNNING_FRESH_MS) status = 'running';
-  return { status, lastMessage: lastAssistant, firstUserMessage: firstUser };
+  return { terminal, lastRole, lastMessage: lastAssistant, firstUserMessage: firstUser };
+}
+
+/** Status from raw signals: turn_ended.status=success => done; error/aborted/interrupted
+ *  => stuck; no terminal + fresh mtime => running; otherwise unknown. */
+export function cursorStatus(raw, mtimeMs, now = Date.now()) {
+  if (raw.terminal === 'success') return 'done';
+  if (raw.terminal === 'error' || raw.terminal === 'aborted' || raw.terminal === 'interrupted') return 'stuck';
+  if (raw.terminal == null && raw.lastRole && now - mtimeMs < RUNNING_FRESH_MS) return 'running';
+  return 'unknown';
+}
+
+/** Pure: parse a Cursor agent transcript JSONL (scan + status in one call). */
+export function parseCursorTranscript(lines, { mtimeMs = Date.now(), now = Date.now() } = {}) {
+  const raw = scanCursorTranscript(lines);
+  return { status: cursorStatus(raw, mtimeMs, now), lastMessage: raw.lastMessage, firstUserMessage: raw.firstUserMessage };
 }
 
 /** Observe the newest top-level agent transcripts (shared row cap). Subagent transcripts are
@@ -90,20 +99,26 @@ export async function observe({ home = process.env.PETDECK_OBSERVE_HOME || os.ho
     if (at === -1 || at !== parts.length - 3) continue;
     const session = parts[at + 1];
     if (session !== path.basename(f, '.jsonl')) continue;
-    let lines, st;
-    try {
-      st = fs.statSync(f);
-      lines = fs.readFileSync(f, 'utf8').split('\n');
-    } catch (error) { rethrowReadFault(error); continue; }
-    const r = parseCursorTranscript(lines, { mtimeMs: st.mtimeMs, now });
-    if (r.status === 'unknown' && !r.lastMessage) continue;
+    // 未变化的文件复用上轮扫描结果（mtime+size 签名）；状态在 memo 外按 now 判定。
+    const parsed = cachedParse(f, () => {
+      let lines, st;
+      try {
+        st = fs.statSync(f);
+        lines = fs.readFileSync(f, 'utf8').split('\n');
+      } catch (error) { rethrowReadFault(error); return null; }
+      return { raw: scanCursorTranscript(lines), mtimeMs: st.mtimeMs };
+    });
+    if (!parsed) continue;
+    const { raw, mtimeMs } = parsed;
+    const status = cursorStatus(raw, mtimeMs, now);
+    if (status === 'unknown' && !raw.lastMessage) continue;
     const project = parts[at - 1] ?? '';
     out.push({
       agent: id, source: 'cursor-transcript-jsonl', session,
-      title: r.firstUserMessage, projectId: project, projectName: humanizeProject(project),
+      title: raw.firstUserMessage, projectId: project, projectName: humanizeProject(project),
       // 失败/中断的回合同样会过期：60 分钟无写入的 stuck 不再永久挂着待处理。
-      status: settleStaleStatus(r.status, st.mtimeMs, now), lastMessage: r.lastMessage.slice(0, 200), turn: '',
-      path: f, updatedAt: st.mtimeMs,
+      status: settleStaleStatus(status, mtimeMs, now), lastMessage: raw.lastMessage.slice(0, 200), turn: '',
+      path: f, updatedAt: mtimeMs,
     });
     if (out.length >= OBSERVE_ROW_LIMIT) break;
   }

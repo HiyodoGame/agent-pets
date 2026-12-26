@@ -11,7 +11,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { latestFiles, rethrowReadFault, safeJson, settleStaleStatus, OBSERVE_ROW_LIMIT } from './shared.mjs';
+import { latestFiles, rethrowReadFault, safeJson, settleStaleStatus, cachedParse, OBSERVE_ROW_LIMIT } from './shared.mjs';
 
 export const id = 'gemini';
 export const name = 'Gemini CLI';
@@ -84,10 +84,15 @@ export async function observe({ home = process.env.PETDECK_OBSERVE_HOME || os.ho
   const out = [];
   for (const f of files) {
     if (path.basename(path.dirname(f)) !== 'chats') continue; // only <project>/chats/<file>
-    let text, st;
-    try { text = fs.readFileSync(f, 'utf8'); st = fs.statSync(f); }
-    catch (error) { rethrowReadFault(error); continue; }
-    const r = parseGeminiSession(text);
+    // 未变化的文件复用上轮解析结果（mtime+size 签名）；状态在 memo 外按 now 判定。
+    const parsed = cachedParse(f, () => {
+      let text, st;
+      try { text = fs.readFileSync(f, 'utf8'); st = fs.statSync(f); }
+      catch (error) { rethrowReadFault(error); return null; }
+      return { r: parseGeminiSession(text), mtimeMs: st.mtimeMs };
+    });
+    if (!parsed) continue;
+    const { r, mtimeMs } = parsed;
     if (r.kind === 'subagent') continue;
     if (r.status === 'unknown' && !r.lastMessage && !r.title) continue;
     const project = path.basename(path.dirname(path.dirname(f)));
@@ -96,10 +101,10 @@ export async function observe({ home = process.env.PETDECK_OBSERVE_HOME || os.ho
       agent: id, source: 'gemini-session-jsonl',
       session: r.session || path.basename(f).replace(/\.jsonl?$/, ''),
       title: r.title.slice(0, 200), projectId: project, projectName: project,
-      status: settleStaleStatus(r.status, st.mtimeMs, now), lastMessage: r.lastMessage.slice(0, 200), turn: '',
-      path: f, updatedAt: st.mtimeMs,
+      status: settleStaleStatus(r.status, mtimeMs, now), lastMessage: r.lastMessage.slice(0, 200), turn: '',
+      path: f, updatedAt: mtimeMs,
     };
-    if (r.tokens) row.tokens = r.tokens;
+    if (r.tokens) row.tokens = { ...r.tokens };
     out.push(row);
     if (out.length >= OBSERVE_ROW_LIMIT) break;
   }

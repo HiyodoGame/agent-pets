@@ -57,8 +57,11 @@ test('opencode.inject: prompt routed via stdin, no shell, parses sessionID', asy
   const r = await opencode.inject({ context: 'ctx', instruction: EVIL }, { run });
   assert.equal(r.ok, true);
   assert.equal(r.sessionID, 'ses_9');
-  assert.notEqual(calls[0].opts.shell, true);
-  assert.ok(String(calls[0].opts.input).includes(EVIL), 'prompt must go through stdin, not argv');
+  // CLI 解析会先跑一次 `--version` 探测，注入本身是最后一次调用。
+  const injectCall = calls.at(-1);
+  assert.deepEqual(injectCall.args, ['run', '--format', 'json']);
+  assert.notEqual(injectCall.opts.shell, true);
+  assert.ok(String(injectCall.opts.input).includes(EVIL), 'prompt must go through stdin, not argv');
 });
 
 test('codex.inject: non-zero exit => ok:false (degrade path)', async () => {

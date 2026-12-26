@@ -2,13 +2,70 @@
 // background service port + password); v1 fallback: local serve HTTP on 4096.
 // Throws when unreachable (freshness contract).
 // inject: opencode run --format json (validated in spike; stable).
-import { runCli } from './exec.mjs';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { runCli, resolveExecutable } from './exec.mjs';
 import { safeJson, settleStaleStatus, OBSERVE_ROW_LIMIT } from './shared.mjs';
 import { handoffPackage } from '../tiers.mjs';
 
 export const id = 'opencode';
 export const name = 'opencode';
 export const tier = 'full';
+
+// ---------------------------------------------------------- CLI discovery ----
+// 2026-12-26 本机核查：PATH 里没有 `opencode`。Rune / OpenCode 桌面版把 CLI 装成
+// `opencode-cli.exe`，放在 %APPDATA%\rune-opencode.stable\cli\<版本>\ 下，后台服务在
+// 动态端口（不是 4096）且 /api/* 需要认证。命令名写死 `opencode` 既看不到会话，也让
+// 托管运行无法启动；这里按候选解析真实可执行文件。
+export const OPENCODE_CLI_NAMES = ['opencode', 'opencode-cli'];
+
+/** Rune 桌面版 CLI 的已知安装位置，按版本目录 mtime 取最新（目录名不是纯 semver）。 */
+export function knownOpenCodeCliPaths({ env = process.env, platform = process.platform, home = os.homedir() } = {}) {
+  if (platform !== 'win32') return [];
+  const appdata = env.APPDATA || path.join(home, 'AppData', 'Roaming');
+  const root = path.join(appdata, 'rune-opencode.stable', 'cli');
+  let dirs;
+  try {
+    dirs = fs.readdirSync(root, { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => path.join(root, d.name));
+  } catch { return []; }
+  const found = [];
+  for (const dir of dirs) {
+    const exe = path.join(dir, 'opencode-cli.exe');
+    try { found.push({ exe, at: fs.statSync(dir).mtimeMs }); } catch { /* raced with an uninstall */ }
+  }
+  return found
+    .sort((a, b) => b.at - a.at)
+    .map((entry) => entry.exe)
+    .filter((exe) => { try { return fs.statSync(exe).isFile(); } catch { return false; } });
+}
+
+/** 同步解析：托管运行适配器的 `command` 在 spawn 时被读取，不能等异步探测。 */
+export function resolveOpenCodeCliSync({ env = process.env, platform = process.platform } = {}) {
+  if (platform !== 'win32') return 'opencode';
+  for (const name of OPENCODE_CLI_NAMES) {
+    const { file } = resolveExecutable(name, { platform, env });
+    if (file && file !== name) return file; // resolveExecutable echoes the name back when nothing was found
+  }
+  return knownOpenCodeCliPaths({ env, platform })[0] ?? null;
+}
+
+// 按 run 实现缓存：注入的假 run 之间互不影响，默认 runCli 只探测一次。
+let resolvedByRun = new WeakMap();
+
+/** 异步解析：逐个候选跑 `--version`，都不通再退回已知安装位置。 */
+export async function resolveOpenCodeCli(run = runCli, { env = process.env, platform = process.platform, home = os.homedir() } = {}) {
+  if (resolvedByRun.has(run)) return resolvedByRun.get(run);
+  let resolved = null;
+  for (const name of OPENCODE_CLI_NAMES) {
+    let r = null;
+    try { r = await run(name, ['--version'], { timeout: 3000 }); } catch { r = null; }
+    if (r && !r.error && (r.status === 0 || String(r.stdout || '').trim())) { resolved = name; break; }
+  }
+  if (!resolved) resolved = knownOpenCodeCliPaths({ env, platform, home })[0] ?? null;
+  resolvedByRun.set(run, resolved);
+  return resolved;
+}
 
 /** Pure: parse `opencode run --format json` stdout -> {response,sessionID}. */
 export function parseRun(stdout) {
@@ -56,6 +113,7 @@ export function stopEventWatcher() {
 /** Test/lifecycle helper: clear runtime state and stop the watcher. */
 export function resetOpenCodeRuntime() {
   runningSessions.clear();
+  resolvedByRun = new WeakMap();
   stopEventWatcher();
 }
 
@@ -122,10 +180,12 @@ function delay(ms, signal) {
 
 /** Discover the CLI-managed v2 service (dynamic port + password). */
 async function discoverService(run) {
-  const url = await run('opencode', ['service', 'status'], { timeout: 5000 });
+  const cmd = await resolveOpenCodeCli(run);
+  if (!cmd) return null;
+  const url = await run(cmd, ['service', 'status'], { timeout: 5000 });
   if (url.status !== 0) return null;
   const base = (String(url.stdout).match(/https?:\/\/\S+/) || [])[0];
-  const pw = await run('opencode', ['service', 'get', 'password'], { timeout: 5000 });
+  const pw = await run(cmd, ['service', 'get', 'password'], { timeout: 5000 });
   if (!base || pw.status !== 0) return null;
   const password = String(pw.stdout).trim();
   return password ? { base, password } : null;
@@ -193,11 +253,15 @@ export function startEventWatcher({ run = runCli, fetchImpl = fetch, retryMs = 5
 export async function observe({ run = runCli, now = Date.now() } = {}) {
   // v2: the background service uses a dynamic port and a CLI-managed password, so
   // let the CLI perform discovery + auth. ~165ms on a real machine (50 sessions).
-  const r = await run('opencode', ['api', 'session.list'], { timeout: 5000 });
-  if (r.status === 0) {
-    let payload;
-    try { payload = JSON.parse(r.stdout); } catch { throw new Error('opencode api: invalid JSON'); }
-    return newestRows('serve-api', payload);
+  // 命令名按候选解析：桌面版装的是 opencode-cli，且不在 PATH。
+  const cmd = await resolveOpenCodeCli(run);
+  if (cmd) {
+    const r = await run(cmd, ['api', 'session.list'], { timeout: 5000 });
+    if (r.status === 0) {
+      let payload;
+      try { payload = JSON.parse(r.stdout); } catch { throw new Error('opencode api: invalid JSON'); }
+      return newestRows('serve-api', payload);
+    }
   }
   // v1 fallback: explicit serve on the historical default port, no auth.
   const res = await fetch('http://127.0.0.1:4096/session', { signal: AbortSignal.timeout(1500) });
@@ -216,8 +280,9 @@ export async function observe({ run = runCli, now = Date.now() } = {}) {
 
 export async function inject(payload, { run = runCli } = {}) {
   const prompt = `${handoffPackage(payload)}\nDo not use any tools.`;
+  const cmd = (await resolveOpenCodeCli(run)) ?? 'opencode';
   // No shell: prompt goes through stdin, never argv/shell.
-  const r = await run('opencode', ['run', '--format', 'json'], { input: prompt, timeout: 120000 });
+  const r = await run(cmd, ['run', '--format', 'json'], { input: prompt, timeout: 120000 });
   const p = parseRun(r.stdout || '');
   if (r.status === 0 && p.response) return { ok: true, response: p.response.slice(0, 400), sessionID: p.sessionID };
   return { ok: false, response: '', summary: r.summary ?? '' };

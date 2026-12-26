@@ -312,7 +312,8 @@ test('opencode v2 observe: unwraps {data}, maps outcome, uses CLI discovery', as
     ] }), stderr: '', error: false, summary: '' };
   };
   const rows = await opencodeObserve({ run });
-  assert.deepEqual(calls[0], ['opencode', 'api', 'session.list']);
+  // CLI 解析会先跑一次 `--version` 探测；会话列表必须用解析出的命令名去取。
+  assert.ok(calls.some((call) => call.join(' ') === 'opencode api session.list'), 'the resolved command must be used');
   assert.equal(rows.length, 2);
   assert.equal(rows[0].session, 'ses_1');
   assert.equal(rows[0].status, 'done');
@@ -388,8 +389,10 @@ test('adapters: inject prompt carries from/context/instruction/artifacts in unif
   await codexInject(payload, { run });
   await claudeInject(payload, { run });
   await opencodeInject(payload, { run });
-  assert.equal(captured.length, 3);
-  for (const { cmd, args, opts } of captured) {
+  // opencode 先做一次 `--version` 探测来解析 CLI，注入本身不在其中。
+  const injectCalls = captured.filter(({ args }) => args[0] !== '--version');
+  assert.equal(injectCalls.length, 3);
+  for (const { cmd, args, opts } of injectCalls) {
     const prompt = cmd === 'opencode' ? opts.input : args.at(-1);
     for (const needle of ['Relay handoff from codex', 'CTX', 'INS', 'a.png', 'b.md']) {
       assert.ok(String(prompt).includes(needle), `${cmd} prompt must include ${needle}`);

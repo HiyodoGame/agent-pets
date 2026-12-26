@@ -10,11 +10,14 @@
 // Completion is settled by process exit (run.exited) so multi-step runs are not cut
 // short; the service still gets a final assistant text for decision detection.
 import { guardDash } from '../../adapters/exec.mjs';
+import { resolveOpenCodeCliSync } from '../../adapters/opencode.mjs';
 
 export const id = 'opencode';
 export const name = 'opencode';
 export const form = 'cli';
-export const command = 'opencode';
+// 桌面版把 CLI 装成 opencode-cli.exe 且不在 PATH（2026-12-26 本机核查）；解析不到时
+// 退回命令名，由 spawn 报 ENOENT，与旧行为一致。
+export const command = resolveOpenCodeCliSync() ?? 'opencode';
 
 export const PERMISSION_MODES = ['default'];
 const DEFAULT_PERMISSION_MODE = 'default';
