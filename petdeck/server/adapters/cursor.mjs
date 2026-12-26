@@ -6,7 +6,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { latestFiles, rethrowReadFault, safeJson, settleStaleStatus, cachedParse, OBSERVE_ROW_LIMIT } from './shared.mjs';
+import { latestFiles, rethrowReadFault, safeJson, settleStaleStatus, cachedParse, recordTime, activityTime, OBSERVE_ROW_LIMIT } from './shared.mjs';
 
 export const id = 'cursor';
 export const name = 'Cursor';
@@ -53,9 +53,13 @@ export function scanCursorTranscript(lines) {
   let lastRole = '';
   let firstUser = '';
   let lastAssistant = '';
+  let lastTs = 0;
   for (const ln of lines) {
     const j = safeJson(ln);
     if (!j) continue;
+    // 记录自带时间戳时优先于文件 mtime（mtime 会被备份/同步工具改写）；没有则回退 mtime。
+    const ts = recordTime(j);
+    if (ts > lastTs) lastTs = ts;
     if (j.type === 'turn_ended') { terminal = j.status ?? 'unknown'; continue; }
     if (j.role === 'user') {
       terminal = null; // a new turn is in progress
@@ -68,7 +72,7 @@ export function scanCursorTranscript(lines) {
       if (text) lastAssistant = text;
     }
   }
-  return { terminal, lastRole, lastMessage: lastAssistant, firstUserMessage: firstUser };
+  return { terminal, lastRole, lastMessage: lastAssistant, firstUserMessage: firstUser, lastTs };
 }
 
 /** Status from raw signals: turn_ended.status=success => done; error/aborted/interrupted
@@ -110,15 +114,16 @@ export async function observe({ home = process.env.PETDECK_OBSERVE_HOME || os.ho
     });
     if (!parsed) continue;
     const { raw, mtimeMs } = parsed;
-    const status = cursorStatus(raw, mtimeMs, now);
+    const updatedAt = activityTime(raw.lastTs, mtimeMs, now);
+    const status = cursorStatus(raw, updatedAt, now);
     if (status === 'unknown' && !raw.lastMessage) continue;
     const project = parts[at - 1] ?? '';
     out.push({
       agent: id, source: 'cursor-transcript-jsonl', session,
       title: raw.firstUserMessage, projectId: project, projectName: humanizeProject(project),
       // 失败/中断的回合同样会过期：60 分钟无写入的 stuck 不再永久挂着待处理。
-      status: settleStaleStatus(status, mtimeMs, now), lastMessage: raw.lastMessage.slice(0, 200), turn: '',
-      path: f, updatedAt: mtimeMs,
+      status: settleStaleStatus(status, updatedAt, now), lastMessage: raw.lastMessage.slice(0, 200), turn: '',
+      path: f, updatedAt,
     });
     if (out.length >= OBSERVE_ROW_LIMIT) break;
   }

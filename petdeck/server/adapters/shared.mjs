@@ -249,6 +249,34 @@ export function clearParseCache() {
   walkCache.clear();
 }
 
+// ------------------------------------------------------- activity time ----
+// Adapters used the file mtime as "last activity". Backup/sync tools rewrite mtime
+// (measured 2026-12-26: 39 Claude session files shared two identical mtimes), which
+// made a live turn look stale (running downgraded to unknown) or a dead turn look
+// fresh. Session records carry their own timestamps, so those win when present.
+
+/** One record's own timestamp in ms: ISO string or epoch number; 0 when absent or unparseable. */
+export function recordTime(record) {
+  const raw = record?.timestamp ?? record?.time;
+  if (typeof raw === 'number') return Number.isFinite(raw) ? raw : 0;
+  if (typeof raw === 'string' && raw) {
+    const parsed = Date.parse(raw);
+    return Number.isNaN(parsed) ? 0 : parsed;
+  }
+  return 0;
+}
+
+/**
+ * Last activity of one session file: the newest record timestamp when the records
+ * carry one, otherwise the file mtime. A record timestamp more than a minute in the
+ * future is treated as bogus (clock skew) so it can never freeze a session as running.
+ */
+export function activityTime(recordTs, mtimeMs, now = Date.now()) {
+  const ts = Number(recordTs);
+  if (Number.isFinite(ts) && ts > 0 && ts <= now + 60_000) return ts;
+  return Number(mtimeMs) || 0;
+}
+
 // ------------------------------------------------------- walk throttle ----
 // latestFiles stats every candidate to sort by mtime. On a large session tree that
 // walk alone can cost most of a poll (kimi-code v2 on this machine: ~640 state.json

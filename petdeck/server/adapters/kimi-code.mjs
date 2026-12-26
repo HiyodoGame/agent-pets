@@ -17,7 +17,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { basenameAny, latestFiles, latestFilesThrottled, rethrowReadFault, tailLines, safeJson, mtimeOf, settleStaleStatus, cachedParse, memoParse, statSignature, OBSERVE_ROW_LIMIT } from './shared.mjs';
+import { basenameAny, latestFiles, latestFilesThrottled, rethrowReadFault, tailLines, safeJson, mtimeOf, settleStaleStatus, cachedParse, memoParse, statSignature, recordTime, activityTime, OBSERVE_ROW_LIMIT } from './shared.mjs';
 
 export const id = 'kimi-code';
 export const name = 'Kimi Code';
@@ -39,13 +39,17 @@ function looksCompactionNotice(text) {
   return t.startsWith('<system>') || t.startsWith('<current_focus>') || t.startsWith('<checkpoint');
 }
 
-/** Pure: parse a v2 wire.jsonl tail -> {status,lastMessage,tokens}. */
+/** Pure: parse a v2 wire.jsonl tail -> {status,lastMessage,tokens,lastTs}. */
 export function parseKimiWire(lines) {
   let status = 'unknown', lastMessage = '';
+  let lastTs = 0;
   const tokens = { input: 0, output: 0, cacheRead: 0 };
   for (const ln of lines) {
     const j = safeJson(ln);
     if (!j) continue;
+    // wire 记录自带 time（epoch ms）：比文件 mtime 更可信。
+    const ts = recordTime(j);
+    if (ts > lastTs) lastTs = ts;
     const t = j.type;
     if (t === 'turn.prompt') status = 'running';
     else if (t === 'prompt.completed') status = j.reason === 'completed' ? 'done' : 'stuck';
@@ -65,15 +69,18 @@ export function parseKimiWire(lines) {
       tokens.cacheRead += Number(u.inputCacheRead ?? 0);
     }
   }
-  return { status, lastMessage, tokens };
+  return { status, lastMessage, tokens, lastTs };
 }
 
-/** Pure: parse a legacy v1 context.jsonl tail -> {status,lastMessage,tokens,title}. */
+/** Pure: parse a legacy v1 context.jsonl tail -> {status,lastMessage,tokens,title,lastTs}. */
 export function parseKimi(lines, _now = Date.now()) {
   let status = 'unknown', lastMessage = '', tokens = 0, lastRole = '', title = '';
+  let lastTs = 0;
   for (const ln of lines) {
     const j = safeJson(ln);
     if (!j) continue;
+    const ts = recordTime(j);
+    if (ts > lastTs) lastTs = ts;
     const role = j.role;
     if (role === '_usage') { if (typeof j.token_count === 'number') tokens = j.token_count; continue; }
     if (role === '_system_prompt' || role === '_checkpoint') continue;
@@ -86,7 +93,7 @@ export function parseKimi(lines, _now = Date.now()) {
   }
   if (lastRole === 'user') status = 'running';
   else if (lastRole === 'assistant') status = 'done';
-  return { status, lastMessage, tokens, title };
+  return { status, lastMessage, tokens, title, lastTs };
 }
 
 /** v2 store: read the newest state.json files, then each session's wire tail. */
@@ -118,10 +125,10 @@ function observeV2(root, now = Date.now()) {
     // projectDir 形如 wd_<slug>_<hash>：去掉前缀与哈希后缀即人类可读的项目名。
     const projectDir = path.basename(path.dirname(dir));
     const slug = projectDir.replace(/^wd_/, '').replace(/_[0-9a-f]{12}$/, '');
-    // 真实活动时间取 wire 的写入时间：state.json 只在改标题等元数据时写，用它会让
-    // 一个 4 天前的会话看起来像「刚刚更新」（也是幽灵 running 的来源之一）。
+    // 真实活动时间取 wire 记录时间（state.json 只在改标题等元数据时写，用它会让
+    // 一个 4 天前的会话看起来像「刚刚更新」；文件 mtime 也会被备份/同步工具改写）。
     const wireAt = wire && fs.existsSync(wire) ? mtimeOf(wire) : 0;
-    let updatedAt = Math.max(Number(state.updatedAt) || 0, wireAt);
+    let updatedAt = activityTime(r.lastTs, Math.max(Number(state.updatedAt) || 0, wireAt), now);
     if (!updatedAt) { try { updatedAt = fs.statSync(f).mtimeMs; } catch { updatedAt = 0; } }
     out.push({
       agent: id, source: 'kimi-code-wire', session: state.id || path.basename(dir),
@@ -153,7 +160,8 @@ function observeLegacy(home, now) {
     const { r, mtimeMs } = parsed;
     if (r.status === 'unknown' && !r.lastMessage) continue;
     const project = path.basename(path.dirname(path.dirname(f)));
-    out.push({ agent: id, source: 'kimi-jsonl', session: path.basename(path.dirname(f)), title: r.title.slice(0, 200), projectId: project, projectName: project, status: settleStaleStatus(r.status, mtimeMs, now), lastMessage: r.lastMessage.slice(0, 200), turn: '', tokens: { total: r.tokens }, path: f, updatedAt: mtimeMs });
+    const updatedAt = activityTime(r.lastTs, mtimeMs, now);
+    out.push({ agent: id, source: 'kimi-jsonl', session: path.basename(path.dirname(f)), title: r.title.slice(0, 200), projectId: project, projectName: project, status: settleStaleStatus(r.status, updatedAt, now), lastMessage: r.lastMessage.slice(0, 200), turn: '', tokens: { total: r.tokens }, path: f, updatedAt });
   }
   return out;
 }

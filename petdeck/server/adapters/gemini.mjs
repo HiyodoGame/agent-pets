@@ -11,7 +11,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { latestFiles, rethrowReadFault, safeJson, settleStaleStatus, cachedParse, OBSERVE_ROW_LIMIT } from './shared.mjs';
+import { latestFiles, rethrowReadFault, safeJson, settleStaleStatus, cachedParse, recordTime, activityTime, OBSERVE_ROW_LIMIT } from './shared.mjs';
 
 export const id = 'gemini';
 export const name = 'Gemini CLI';
@@ -42,7 +42,11 @@ function readRecords(text) {
 export function parseGeminiSession(text) {
   const meta = {};
   const messages = [];
+  let lastTs = 0;
   for (const j of readRecords(text)) {
+    // 消息记录自带 timestamp：比文件 mtime 更可信（mtime 会被备份/同步工具改写）。
+    const ts = recordTime(j);
+    if (ts > lastTs) lastTs = ts;
     if (j.$set && typeof j.$set === 'object') { Object.assign(meta, j.$set); continue; }
     if (j.$patch || j.$rewindTo) continue;
     if (j.id && !j.$patch) messages.push(j);
@@ -74,7 +78,7 @@ export function parseGeminiSession(text) {
   }
 
   const title = (typeof meta.summary === 'string' && meta.summary.trim()) || firstUser;
-  return { status, title, lastMessage, tokens, session: meta.sessionId ?? '', kind: meta.kind ?? '' };
+  return { status, title, lastMessage, tokens, session: meta.sessionId ?? '', kind: meta.kind ?? '', lastTs };
 }
 
 /** Observe the newest main-agent sessions (shared row cap). Missing root => [] (source absent). */
@@ -96,13 +100,14 @@ export async function observe({ home = process.env.PETDECK_OBSERVE_HOME || os.ho
     if (r.kind === 'subagent') continue;
     if (r.status === 'unknown' && !r.lastMessage && !r.title) continue;
     const project = path.basename(path.dirname(path.dirname(f)));
+    const updatedAt = activityTime(r.lastTs, mtimeMs, now);
     // 没有显式回合结束事件，running 只能靠最近写入证明；静默超时后不再冒称运行中。
     const row = {
       agent: id, source: 'gemini-session-jsonl',
       session: r.session || path.basename(f).replace(/\.jsonl?$/, ''),
       title: r.title.slice(0, 200), projectId: project, projectName: project,
-      status: settleStaleStatus(r.status, mtimeMs, now), lastMessage: r.lastMessage.slice(0, 200), turn: '',
-      path: f, updatedAt: mtimeMs,
+      status: settleStaleStatus(r.status, updatedAt, now), lastMessage: r.lastMessage.slice(0, 200), turn: '',
+      path: f, updatedAt,
     };
     if (r.tokens) row.tokens = { ...r.tokens };
     out.push(row);
