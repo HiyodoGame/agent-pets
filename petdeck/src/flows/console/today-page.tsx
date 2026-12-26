@@ -190,7 +190,7 @@ export function TodayPage() {
       </div>
 
       <div className="today-workbench">
-        <ManagerPanel projects={projects} onDispatched={refreshAll} />
+        <ManagerPanel projects={projects} onDispatched={refreshAll} onNewTask={() => setNewTaskOpen(true)} />
         <div className="today-main">
           {error && <p className="console-banner error" role="alert">{error}</p>}
           {decisions.error && <p className="console-banner error" role="alert">{decisions.error}</p>}

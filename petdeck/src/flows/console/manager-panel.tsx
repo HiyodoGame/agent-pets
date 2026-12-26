@@ -1,6 +1,6 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { Bot, Check, ChevronDown, Loader2, Pencil, Send, Settings2, Sparkles, X } from 'lucide-react'
+import { Bot, Check, ChevronDown, Loader2, Pencil, Plus, Send, Settings2, Sparkles, X } from 'lucide-react'
 import {
   cancelManagerMessage,
   confirmProposal,
@@ -28,11 +28,13 @@ const AGENT_OPTIONS = ['claude-code', 'kimi-code', 'opencode'] as const
 interface ManagerPanelProps {
   projects: Project[]
   onDispatched: () => void
+  /** 经理未配置时的主入口：不逼用户先配模型，可以直接新建任务。 */
+  onNewTask?: () => void
 }
 
 /** The manager conversation and its proposals. The manager can plan, but the
  *  only path from a proposal to real tasks is the user's Confirm button here. */
-export function ManagerPanel({ projects, onDispatched }: ManagerPanelProps) {
+export function ManagerPanel({ projects, onDispatched, onNewTask }: ManagerPanelProps) {
   const navigate = useNavigate()
   const { locale } = useLocale()
   const [manager, setManager] = useState<ManagerSettings | null>(null)
@@ -342,6 +344,21 @@ export function ManagerPanel({ projects, onDispatched }: ManagerPanelProps) {
         </div>
       ) : null}
 
+      {manager && !manager.ready ? (
+        <div className="manager-unconfigured">
+          <p>{t('console.manager.unconfiguredHint')}</p>
+          <div className="manager-unconfigured-actions">
+            <button type="button" className="button ghost small" onClick={() => navigate('/settings')}>
+              <Settings2 aria-hidden="true" />{t('console.manager.configure')}
+            </button>
+            {onNewTask ? (
+              <button type="button" className="button primary small" onClick={onNewTask}>
+                <Plus aria-hidden="true" />{t('console.newTask.title')}
+              </button>
+            ) : null}
+          </div>
+        </div>
+      ) : (
       <div className="manager-composer">
         <textarea
           rows={3}
@@ -372,6 +389,7 @@ export function ManagerPanel({ projects, onDispatched }: ManagerPanelProps) {
           </span>
         </div>
       </div>
+      )}
     </aside>
   )
 }

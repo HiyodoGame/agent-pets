@@ -29,7 +29,7 @@ function browserStorage(): SnapshotStorage | null {
 export function DataSourceProvider({ demo = false, children }: { demo?: boolean; children: ReactNode }) {
   const [data, setData] = useState<PetData>(emptyLive)
   const [agentEvents, setAgentEvents] = useState<RawAgentEvent[]>([])
-  const [conn, setConn] = useState<ConnSnapshot>({ state: 'reconnecting', fails: 0 })
+  const [conn, setConn] = useState<ConnSnapshot>({ state: 'connecting', fails: 0 })
   const [savedAt, setSavedAt] = useState<number | null>(null)
   const eventsRef = useRef<PetEvent[]>([])
   const dedupRef = useRef(createDeduper(500))
