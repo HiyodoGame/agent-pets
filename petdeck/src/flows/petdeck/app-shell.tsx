@@ -78,7 +78,8 @@ function Shell({ appearance, onToggleAppearance, demo, onToggleDemo }: {
   const running = tasks.filter((task) => task.status === 'running').length
   const bridgeStartupError = bridgeConfigError()
   const offline = connState === 'offline' && !demo
-  const degraded = connState !== 'live' && !demo
+  // 冷启动（首次健康检查还没回来）不算降级：桌宠与状态点保持正常，只在标题栏显示「正在连接」。
+  const degraded = !demo && (connState === 'offline' || connState === 'reconnecting')
   const petStatus = degraded ? 'offline' : running > 0 ? 'running' : 'idle'
   const clock = savedAt !== null
     ? new Date(savedAt).toLocaleTimeString(locale === 'zh' ? 'zh-CN' : 'en-US', { hour: '2-digit', minute: '2-digit' })
@@ -87,10 +88,12 @@ function Shell({ appearance, onToggleAppearance, demo, onToggleDemo }: {
     ? t('shell.demo')
     : connState === 'live'
       ? t('shell.live')
-      : connState === 'reconnecting'
-        ? t('shell.reconnecting')
-        : clock ? t('shell.offlineAt', { time: clock }) : t('shell.offline')
-  const connectionState = demo ? 'live' : offline ? 'offline' : connState === 'reconnecting' ? 'reconnecting' : 'live'
+      : connState === 'connecting'
+        ? t('shell.connecting')
+        : connState === 'reconnecting'
+          ? t('shell.reconnecting')
+          : clock ? t('shell.offlineAt', { time: clock }) : t('shell.offline')
+  const connectionState = demo ? 'live' : offline ? 'offline' : connState === 'live' ? 'live' : 'reconnecting'
 
   return (
     <div data-theme={appearance} data-style="soft" className="app-shell">

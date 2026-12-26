@@ -1389,7 +1389,8 @@ input[type="checkbox"]:not(.pd-switch) {
 .agent-card header { display: flex; align-items: center; gap: var(--pd-space-3); }
 .agent-card header > div:last-child { display: flex; flex-direction: column; }
 .agent-card p { margin: 0; color: var(--color-text-secondary); font-size: var(--font-size-sm); line-height: 1.55; }
-.agent-card footer { margin-block-start: auto; padding-block-start: var(--pd-space-2); border-block-start: 0.0625rem solid var(--color-border-tertiary); }
+.agent-card footer { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--pd-space-2); margin-block-start: auto; padding-block-start: var(--pd-space-2); border-block-start: 0.0625rem solid var(--color-border-tertiary); }
+.agent-card footer .probe-state { font-size: 0.6875rem; font-weight: 600; }
 .agent-state { display: inline-flex; padding: 0.125rem 0.5rem; border: 0.0625rem solid var(--color-border-secondary); border-radius: 999px; color: var(--color-text-secondary); font-size: 0.6875rem; font-weight: 600; }
 .agent-card[data-state="ready"] .agent-state { border-color: var(--color-success-border); background: var(--color-success-bg); color: var(--color-success); }
 .agent-card[data-state="planned"] .agent-state { border-color: var(--color-info-border); background: var(--color-info-bg); color: var(--color-info); }
@@ -1788,6 +1789,10 @@ input[type="checkbox"]:not(.pd-switch) {
 .manager-composer textarea:focus { border-color: var(--color-primary-border); outline: none; }
 .manager-composer-foot { display: flex; align-items: center; justify-content: space-between; gap: var(--pd-space-2); color: var(--color-text-quaternary); font-size: 0.6875rem; }
 .manager-composer-actions { display: inline-flex; align-items: center; gap: var(--pd-space-2); }
+.manager-unconfigured { display: flex; flex-direction: column; gap: var(--pd-space-3); padding: var(--pd-space-3) var(--pd-space-4) var(--pd-space-4); border-block-start: 0.0625rem solid var(--color-border-secondary); }
+.manager-unconfigured p { margin: 0; color: var(--color-text-secondary); font-size: var(--font-size-xs); line-height: 1.6; }
+.manager-unconfigured-actions { display: flex; flex-wrap: wrap; gap: var(--pd-space-2); }
+.manager-unconfigured-actions svg { inline-size: var(--pd-icon-sm); block-size: var(--pd-icon-sm); }
 
 .manager-settings-form .field > span { display: inline-flex; align-items: center; gap: 0.375rem; }
 .manager-settings-form .field svg { flex: none; inline-size: 0.875rem; block-size: 0.875rem; }

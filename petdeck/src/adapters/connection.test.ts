@@ -1,10 +1,26 @@
-// RED tests for connection state machine (live / reconnecting / offline).
+// RED tests for connection state machine (connecting / live / reconnecting / offline).
 // Run: node --test src/adapters/connection.test.ts
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { nextConnState, visibleConnState, FAILS_TO_OFFLINE, type ConnSnapshot } from './connection.ts';
+import { nextConnState, visibleConnState, FAILS_TO_OFFLINE, CONNECTING_FAILS_TO_OFFLINE, type ConnSnapshot } from './connection.ts';
 
 const init: ConnSnapshot = { state: 'reconnecting', fails: 0 };
+
+test('conn: a cold start stays connecting until the bridge answers', () => {
+  assert.deepEqual(nextConnState({ state: 'connecting', fails: 0 }, { type: 'health', ok: false }), { state: 'connecting', fails: 1 });
+  assert.deepEqual(nextConnState({ state: 'connecting', fails: 1 }, { type: 'health', ok: false }), { state: 'connecting', fails: 2 });
+  assert.deepEqual(
+    nextConnState({ state: 'connecting', fails: 2 }, { type: 'health', ok: false }),
+    { state: 'offline', fails: CONNECTING_FAILS_TO_OFFLINE },
+    'a bridge that never answers must still end up offline',
+  );
+});
+
+test('conn: connecting + health ok -> live; an sse close while connecting changes nothing', () => {
+  assert.deepEqual(nextConnState({ state: 'connecting', fails: 2 }, { type: 'health', ok: true }), { state: 'live', fails: 0 });
+  const connecting: ConnSnapshot = { state: 'connecting', fails: 1 };
+  assert.deepEqual(nextConnState(connecting, { type: 'sse', open: false }), connecting);
+});
 
 test('conn: health ok -> live, fails reset', () => {
   assert.deepEqual(nextConnState(init, { type: 'health', ok: true }), { state: 'live', fails: 0 });

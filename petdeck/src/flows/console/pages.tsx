@@ -4,6 +4,7 @@ import { Bot, AlertTriangle, Check, Eye, FolderGit2, FolderPlus, Loader2, Plus, 
 import {
   deleteProject,
   getObservedSessions,
+  getRuntimeStatus,
   getSettings,
   listAgents,
   listProjects,
@@ -12,6 +13,7 @@ import {
   type AgentInfo,
   type ObserveAgentStat,
   type Project,
+  type RuntimeAdapterProbe,
   type RuntimeSettings,
 } from '../../adapters/runtime-client.ts'
 import { t, useLocale, type Locale } from '../../i18n/index.ts'
@@ -202,10 +204,28 @@ function ObserveStats({ stat, locale }: { stat: ObserveAgentStat; locale: Locale
   )
 }
 
+/** 托管 Agent 的 id 与探测表 id 不完全同名（claude-code 的 CLI 叫 claude）。 */
+const PROBE_ID: Record<string, string> = { 'claude-code': 'claude' }
+
+/** 探测结果：未安装时给出期望命令，让用户知道下一步该装什么。 */
+function ProbeBadge({ probe }: { probe: RuntimeAdapterProbe | null }) {
+  if (!probe) return <span className="probe-state unknown">{t('console.settings.probeUnknown')}</span>
+  if (probe.detected === true) return <span className="probe-state ok">{probe.version ?? t('console.settings.probeDetected')}</span>
+  if (probe.detected === false) {
+    return (
+      <span className="probe-state missing" title={t('console.agents.probeMissingHint', { command: probe.command ?? '' })}>
+        {t('console.settings.probeMissing')}{probe.command ? ' · ' + probe.command : ''}
+      </span>
+    )
+  }
+  return <span className="probe-state unknown">{t('console.settings.probeUnknown')}</span>
+}
+
 export function AgentsPage() {
   const { locale } = useLocale()
   const [agents, setAgents] = useState<AgentInfo[]>([])
   const [observeAgents, setObserveAgents] = useState<ObserveAgentStat[]>([])
+  const [probes, setProbes] = useState<RuntimeAdapterProbe[] | null>(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
 
@@ -220,9 +240,14 @@ export function AgentsPage() {
     getObservedSessions(20)
       .then((snapshot) => { if (!disposed) setObserveAgents(snapshot.agents) })
       .catch(() => { if (!disposed) setObserveAgents([]) })
+    // 深探测会逐个 spawn CLI 的 --version（服务端缓存 60s），只作提示，不阻塞页面。
+    getRuntimeStatus()
+      .then((status) => { if (!disposed) setProbes(status.adapters ?? []) })
+      .catch(() => { if (!disposed) setProbes([]) })
     return () => { disposed = true }
   }, [])
 
+  const probeOf = (id: string) => probes?.find((probe) => probe.id === (PROBE_ID[id] ?? id)) ?? null
   const runtimeIds = new Set(agents.map((agent) => agent.id))
   const observeOnly = observeAgents.filter((stat) => !runtimeIds.has(stat.id))
 
@@ -240,8 +265,10 @@ export function AgentsPage() {
         <div className="agent-grid">
           {agents.map((agent) => {
             const stat = observeAgents.find((entry) => entry.id === agent.id)
+            const probe = probeOf(agent.id)
+            const missing = probe?.detected === false
             return (
-              <article className="panel-card agent-card" key={agent.id} data-state="ready">
+              <article className="panel-card agent-card" key={agent.id} data-state={missing ? 'blocked' : 'ready'}>
                 <header><div className="agent-icon"><Bot aria-hidden="true" /></div><div><h2>{agent.name}</h2><span>{agent.id} · {agent.command}</span></div></header>
                 <dl className="capability-grid">
                   {CAPABILITY_ROWS.map((row) => {
@@ -259,7 +286,10 @@ export function AgentsPage() {
                   </div>
                 </dl>
                 {stat ? <ObserveStats stat={stat} locale={locale} /> : null}
-                <footer><span className="agent-state">{t('console.agents.state.ready')}</span></footer>
+                <footer>
+                  <span className="agent-state">{missing ? t('console.agents.state.missing') : t('console.agents.state.ready')}</span>
+                  <ProbeBadge probe={probe} />
+                </footer>
               </article>
             )
           })}
@@ -267,7 +297,10 @@ export function AgentsPage() {
             <article className="panel-card agent-card observe-card" key={stat.id} data-state={stat.ok ? 'ready' : 'blocked'}>
               <header><div className="agent-icon"><Eye aria-hidden="true" /></div><div><h2>{stat.name}</h2><span>{stat.id} · {t('console.observe.readOnly')}</span></div></header>
               <ObserveStats stat={stat} locale={locale} />
-              <footer><span className="agent-state">{stat.ok ? t('console.agents.observe.ok') : t('console.agents.state.blocked')}</span></footer>
+              <footer>
+                <span className="agent-state">{stat.ok ? t('console.agents.observe.ok') : t('console.agents.state.blocked')}</span>
+                <ProbeBadge probe={probeOf(stat.id)} />
+              </footer>
             </article>
           ))}
           <article className="panel-card agent-card" data-state="blocked">
