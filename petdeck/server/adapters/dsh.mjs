@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
-import { latestFiles, rethrowReadFault, settleStaleStatus, cachedParse, OBSERVE_ROW_LIMIT } from './shared.mjs';
+import { latestFiles, rethrowReadFault, settleStaleStatus, cachedParse, recordTime, activityTime, OBSERVE_ROW_LIMIT } from './shared.mjs';
 
 export const id = 'dsh';
 export const name = 'DeepSeek Harness';
@@ -57,7 +57,11 @@ export function parseDshEvents(events, _now = Date.now()) {
   let status = 'unknown', lastMessage = '', title = '', turn = '', session = '', cwd = '';
   let pendingApproval = false;
   let approval = null;
+  let lastTs = 0;
   for (const e of events) {
+    // 每个事件自带 time（epoch ms）：比文件 mtime 更可信（mtime 会被备份/同步工具改写）。
+    const ts = recordTime(e);
+    if (ts > lastTs) lastTs = ts;
     const t = e?.type;
     if (t === 'session/title') title = e.data?.title ?? title;
     // session 头事件是扁平的 {"type":"session","version":4,"id","cwd"}（不是 data 包裹）；
@@ -76,7 +80,7 @@ export function parseDshEvents(events, _now = Date.now()) {
     }
   }
   if (pendingApproval) status = 'waiting';
-  return { status, lastMessage, title, turn, session, cwd, approval: pendingApproval ? approval : null };
+  return { status, lastMessage, title, turn, session, cwd, approval: pendingApproval ? approval : null, lastTs };
 }
 
 /** Observe newest sessions (shared row cap). Injectable home for tests. Throws on real faults. */
@@ -99,12 +103,14 @@ export async function observe({ home = process.env.PETDECK_OBSERVE_HOME || os.ho
     if (!parsed) continue;
     const { r, mtimeMs } = parsed;
     if (r.status === 'unknown' && !r.lastMessage && !r.title) continue;
+    // 事件自带时间优先于文件 mtime（备份/同步工具会改写 mtime）。
+    const updatedAt = activityTime(r.lastTs, mtimeMs, now);
     // approval/asked 是 dsh 的真实等待证据；桥接层只认带证据的 waiting。
-    const status = settleStaleStatus(r.status, mtimeMs, now);
+    const status = settleStaleStatus(r.status, updatedAt, now);
     const notify = status === 'waiting' && r.approval
-      ? { message: `等待批准：${r.approval.toolName || '工具调用'}`, type: 'approval', at: mtimeMs }
+      ? { message: `等待批准：${r.approval.toolName || '工具调用'}`, type: 'approval', at: updatedAt }
       : undefined;
-    out.push({ agent: id, source: 'dsh-zstd', session: r.session || path.basename(path.dirname(f)), title: r.title, status, lastMessage: r.lastMessage.slice(0, 200), turn: r.turn, cwd: r.cwd, path: f, updatedAt: mtimeMs, notify });
+    out.push({ agent: id, source: 'dsh-zstd', session: r.session || path.basename(path.dirname(f)), title: r.title, status, lastMessage: r.lastMessage.slice(0, 200), turn: r.turn, cwd: r.cwd, path: f, updatedAt, notify });
   }
   return out;
 }

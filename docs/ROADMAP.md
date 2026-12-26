@@ -27,10 +27,10 @@
 
 ### 3. 会话时间与状态可靠
 
-- 阶段：未开始；证据：无。
-- 现状：本机 32 个 Claude 会话文件 mtime 同为 12-16 22:59:08.816、7 个同为 12-17 22:59:06.395（原因未查）；观察适配器以文件 mtime 作最后活动，mtime 失真时 running 会被误降级为 unknown。
-- 做法：`updatedAt` 取「最后一条记录 timestamp」与 mtime 的较大者；一并核对 opencode、kimi-code、zcode 的最近活动口径。
-- 验收：造一个 mtime 被改旧的运行中会话，状态仍为 running；观察列表时间与真实最后活动一致。
+- 阶段：代码完成（**A**，本地工作区，未合入未发布）；证据：`npm test` 718/718、`oxlint` 0 error；本机验证 Claude 50 行的 `updatedAt` 由两个相同 mtime 变为各会话真实活动时间。
+- 已做：文件型适配器（Claude、Codex、Kimi Code v2、DSH、Gemini、Cursor）改用记录自带时间戳作最后活动，无时间戳或时间戳无效（晚于当前 60 秒以上）才回退 mtime；`settleStaleStatus` 与等待证据时间都用这个活动时间。新增 `server/observe-activity-time.test.mjs`（10 例）。
+- 残余：Cursor 记录没有时间戳，仍用 mtime；ZCode / DevEco / opencode 用数据库或 API 时间，不受影响；Claude 2.1.x 会在文件末尾追加不带时间戳的元数据记录（`last-prompt` / `cost-state` / `api-request-route`），此时取窗口内最新带时间戳的记录。
+- 验收（剩余）：合入后 CI 绿；在下一候选发布物上复测「mtime 被改旧的运行中会话仍为 running」。
 
 ### 4. 可用性门槛与自用周重新起算
 

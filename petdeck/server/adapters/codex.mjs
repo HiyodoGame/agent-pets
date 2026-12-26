@@ -11,7 +11,7 @@
 import os from 'node:os';
 import path from 'node:path';
 import { runCli, guardDash } from './exec.mjs';
-import { tailLines, headLines, latestFiles, safeJson, mtimeOf, settleStaleStatus, cachedParse, OBSERVE_ROW_LIMIT } from './shared.mjs';
+import { tailLines, headLines, latestFiles, safeJson, mtimeOf, settleStaleStatus, cachedParse, recordTime, activityTime, OBSERVE_ROW_LIMIT } from './shared.mjs';
 import { handoffPackage } from '../tiers.mjs';
 
 export const id = 'codex';
@@ -39,9 +39,13 @@ function looksInjected(text) {
 /** Pure: parse rollout jsonl lines -> {status,lastMessage,turn,cwd,title}. */
 export function parseRollout(lines) {
   let status = 'unknown', lastMessage = '', turn = '', cwd = '', title = '';
+  let lastTs = 0;
   for (const ln of lines) {
     const j = safeJson(ln);
     if (!j) continue;
+    // rollout 每条记录都带 timestamp；它比文件 mtime 更可信（mtime 会被备份/同步工具改写）。
+    const ts = recordTime(j);
+    if (ts > lastTs) lastTs = ts;
     if (j.type === 'session_meta') { cwd = j.payload?.cwd ?? cwd; continue; }
     if (j.type === 'turn_context') { cwd = cwd || (j.payload?.cwd ?? ''); continue; }
     const p = j.payload;
@@ -61,7 +65,7 @@ export function parseRollout(lines) {
     }
     if (p?.turn_id) turn = p.turn_id;
   }
-  return { status, lastMessage, turn, cwd, title };
+  return { status, lastMessage, turn, cwd, title, lastTs };
 }
 
 export function observe({ now = Date.now() } = {}) {
@@ -76,7 +80,7 @@ export function observe({ now = Date.now() } = {}) {
     // 未变化的文件复用上轮解析结果（mtime+size 签名），状态过期判断在 memo 外按 now 做。
     const r = cachedParse(f, () => parseRollout([...headLines(f, 60), ...tailLines(f, 400)]));
     if (r.status === 'unknown' && !r.lastMessage && !r.title) continue;
-    const updatedAt = mtimeOf(f);
+    const updatedAt = activityTime(r.lastTs, mtimeOf(f), now);
     out.push({
       agent: id, source: 'rollout-jsonl', session: path.basename(f),
       status: settleStaleStatus(r.status, updatedAt, now),

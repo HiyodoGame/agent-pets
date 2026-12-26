@@ -3,7 +3,7 @@
 import os from 'node:os';
 import path from 'node:path';
 import { runCli, guardDash } from './exec.mjs';
-import { tailLines, latestFiles, safeJson, mtimeOf, settleStaleStatus, cachedParse, OBSERVE_ROW_LIMIT } from './shared.mjs';
+import { tailLines, latestFiles, safeJson, mtimeOf, settleStaleStatus, cachedParse, recordTime, activityTime, OBSERVE_ROW_LIMIT } from './shared.mjs';
 import { handoffPackage } from '../tiers.mjs';
 import { computeUsageWindow } from '../usage-window.mjs';
 
@@ -30,11 +30,15 @@ function looksLikePrompt(text) {
 
 export function parseClaude(lines) {
   let status = 'unknown', lastMessage = '', cwd = '', title = '';
+  let lastTs = 0;
   const tokens = { input: 0, output: 0, cacheRead: 0 };
   const usageMarks = [];
   for (const ln of lines) {
     const j = safeJson(ln);
     if (!j) continue;
+    // 记录自带时间戳优先于文件 mtime（备份/同步工具会改写 mtime）。
+    const ts = recordTime(j);
+    if (ts > lastTs) lastTs = ts;
     cwd = j.cwd ?? cwd;
     if (j.type === 'assistant') {
       const stop = j.message?.stop_reason;
@@ -66,7 +70,7 @@ export function parseClaude(lines) {
       status = j.is_error ? 'stuck' : 'done';
     }
   }
-  return { status, lastMessage, cwd, title, tokens, usageMarks };
+  return { status, lastMessage, cwd, title, tokens, usageMarks, lastTs };
 }
 
 /** Pure: the newest AskUserQuestion tool_use that has no tool_result yet.
@@ -153,9 +157,9 @@ export function observe(now = Date.now()) {
     const { r, ask } = parsed;
     marks.push(...r.usageMarks);
     if (r.status === 'unknown' && !r.lastMessage) continue;
-    // 文件 mtime 才是这一轮 turn 的最后写入时间：running 必须在最近仍被写入，
-    // 否则一个被中断的旧 turn 会永久显示「运行中」（kimi 适配器踩过同样的坑）。
-    const updatedAt = mtimeOf(f);
+    // 文件 mtime 只是兜底：备份/同步工具会改写它（本机 39 个会话文件共用两个相同 mtime），
+    // 记录自带时间戳才是真实活动时间。
+    const updatedAt = activityTime(r.lastTs, mtimeOf(f), now);
     // Notification hook 是权限确认/空闲等待的唯一可靠信号：jsonl 里看不到它。
     const notify = hooks.get(path.basename(f, '.jsonl'));
     // 显式 notify 可能比文件 mtime 新；等待证据的有效期按两者中较新的时间算。
